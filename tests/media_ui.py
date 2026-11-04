@@ -135,6 +135,18 @@ def sound_finish():
   win.find_button.emit('clicked');assert win.client.commands[-1]==('find','stop',{})
   win.render_find_phone({});assert win.find_button.get_label()=='Ring'
   win.find_button.emit('clicked');assert win.client.commands[-1]==('find','ring',{})
+  # Choosing and rendering an output never changes phone routing until Apply.
+  win.capabilities['sound']['status']='available'
+  state['sound']['media_output']={'available':True,'selected':'ab'*16,'error':'','routes':[{'id':'ab'*16,'name':'Phone speaker','selected':True},{'id':'cd'*16,'name':'Bluetooth headphones','selected':False}]}
+  win.render_sound(state);count=len(win.client.commands)
+  assert win.phone_media_output.get_sensitive()
+  win.phone_media_output.set_selected(1);win.render_sound(state)
+  assert len(win.client.commands)==count,'Opening and selecting the chooser cannot route audio'
+  assert win.phone_media_output.get_selected()==1,'Quiet refreshes preserve the pending user choice'
+  win.phone_media_output_apply.emit('clicked')
+  assert win.client.commands[-1]==('sound','media_output',{'source':'phone','output':'cd'*16})
+  state['sound']['media_output']['available']=False;state['sound']['media_output']['error']='End the call before changing phone media output';win.render_sound(state)
+  assert not win.phone_media_output_apply.get_sensitive()
   print('GTK media and device-volume source routing, quiet updates, debounce and stale gesture checks passed',flush=True)
  except Exception:failures.append(traceback.format_exc())
  app.quit();return False

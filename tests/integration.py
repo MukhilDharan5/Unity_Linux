@@ -168,7 +168,7 @@ class Integration(unittest.TestCase):
         path = '/org/unityconnect/devices/d_' + DEVICE
         wait_for(lambda: 'connected' in self.cli('list').stdout)
         caps = json.loads(self.cli('capabilities', DEVICE).stdout)
-        self.assertEqual(len(caps), 28)
+        self.assertEqual(len(caps), 30)
         for feature in ('call_control',):
             self.assertEqual(next(c for c in caps if c['id'] == feature)['status'], 'available')
         # Private phone state is blocked before an explicit client grant.

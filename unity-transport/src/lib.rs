@@ -31,7 +31,7 @@ pub enum Workload {
 pub fn workload(feature: &str) -> Workload {
     if matches!(
         feature,
-        "files" | "photos" | "browsing" | "audio" | "screen"
+        "files" | "photos" | "browsing" | "audio" | "screen" | "scrcpy"
     ) {
         Workload::Bulk
     } else {

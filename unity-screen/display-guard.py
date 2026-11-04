@@ -161,7 +161,7 @@ class DisplayPower:
 
 
 class GnomeDisplayPower:
-    """Temporary Mutter monitor layout, with no brightness or global DPMS writes."""
+    """Temporary layout plus verified panel power, with journaled restoration."""
     kind = 'gnome-output'
     maximum = 1
     destination = 'org.gnome.Mutter.DisplayConfig'
@@ -179,6 +179,8 @@ class GnomeDisplayPower:
         if len(panels) != 1: raise RuntimeError('A single connected laptop panel is required')
         self.name = panels[0]
         self.recovery = recovery or self.configuration(monitors, logical, properties)
+        if recovery is None: self.recovery['power_save_mode'] = self.power_mode()
+        self.power_fallback = False
         self.logical_size = None
         if configure:
             if not virtual_output: raise RuntimeError('Start Use phone as main display to switch off the laptop panel')
@@ -235,6 +237,48 @@ class GnomeDisplayPower:
     def healthy(self):
         _, monitors, logical, _ = self.read_state()
         self.require_virtual(monitors, logical)
+        if self.power_fallback and not self.brightness(): self.ensure_panel_off(logical)
+
+    def power_mode(self):
+        return self.bus.call_sync(self.destination, self.path, 'org.freedesktop.DBus.Properties', 'Get',
+            self.GLib.Variant('(ss)', (self.interface, 'PowerSaveMode')), None,
+            self.Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+
+    def set_power_mode(self, value):
+        self.bus.call_sync(self.destination, self.path, 'org.freedesktop.DBus.Properties', 'Set',
+            self.GLib.Variant('(ssv)', (self.interface, 'PowerSaveMode', self.GLib.Variant('i', value))),
+            None, self.Gio.DBusCallFlags.NONE, 2000, None)
+
+    def panel_powered(self):
+        # Mutter can omit eDP from its layout while KMS keeps scanning out the
+        # last framebuffer. Read the driver rather than reporting that as Off.
+        connectors = list(Path('/sys/class/drm').glob('card*-' + self.name))
+        if len(connectors) != 1: return None
+        try:
+            enabled = (connectors[0] / 'enabled').read_text().strip()
+            dpms = (connectors[0] / 'dpms').read_text().strip().lower()
+            return enabled != 'disabled' and dpms != 'off'
+        except OSError: return None
+
+    def ensure_panel_off(self, logical):
+        if self.panel_powered() is not True: return
+        if any(member[0] != self.virtual_output for group in logical for member in group[5]):
+            raise RuntimeError('GNOME cannot power off this laptop panel without affecting the other active monitors')
+        # On affected AMD/KMS systems layout changes alone leave eDP enabled.
+        # PowerSaveMode turns off physical scanout while the virtual monitor
+        # continues streaming. Use it only when no other physical output is on.
+        self.power_fallback = True
+        self.set_power_mode(3)
+        for _ in range(20):
+            if self.panel_powered() is not True: return
+            time.sleep(.05)
+        raise RuntimeError('GNOME did not physically power off the laptop display')
+
+    def display_on(self):
+        return bool(self.brightness() or self.panel_powered() is True)
+
+    def needs_restore(self):
+        return 'power_save_mode' in self.recovery and self.power_mode() != self.recovery['power_save_mode']
 
     def brightness(self):
         _, monitors, logical, _ = self.read_state()
@@ -274,6 +318,8 @@ class GnomeDisplayPower:
         self.bus.call_sync(self.destination, self.path, self.interface, 'ApplyMonitorsConfig',
             self.GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, 1, groups, properties)),
             None, self.Gio.DBusCallFlags.NONE, 3000, None)
+        if configuration.get('power_save_mode', -1) >= 0:
+            self.set_power_mode(configuration['power_save_mode'])
 
     def extend(self):
         _, monitors, logical, properties = self.read_state()
@@ -308,10 +354,12 @@ class GnomeDisplayPower:
     def set(self, value):
         if value:
             self.apply(self.recovery)
+            self.power_fallback = False
             return
         _, monitors, logical, properties = self.read_state()
         self.require_virtual(monitors, logical)
-        if not self.brightness() and self.phone_primary(): return
+        if not self.brightness() and self.phone_primary():
+            self.ensure_panel_off(logical); return
         current = self.configuration(monitors, logical, properties)
         panel = next((g for g in current['logical'] if any(m[0] == self.name for m in g[5])), None)
         if panel is None: raise RuntimeError('Laptop panel layout is unavailable')
@@ -334,6 +382,7 @@ class GnomeDisplayPower:
             raise RuntimeError('The OS did not make the phone the primary display')
         _, monitors, logical, _ = self.read_state()
         self.update_size(monitors, logical)
+        self.ensure_panel_off(logical)
 
 
 def gnome_session():
@@ -440,7 +489,7 @@ class DisplayGuard:
         if self.previous is not None:
             # Extended mode restores its layout even while the panel stays on.
             # Primary mode preserves a later local panel restoration.
-            if self.extended or self.hardware.brightness() == 0:
+            if self.extended or self.hardware.brightness() == 0 or getattr(self.hardware, 'needs_restore', lambda: False)():
                 self.hardware.set(self.previous)
                 if self.hardware.brightness() == 0:
                     raise RuntimeError('Laptop display restoration is still pending')
@@ -449,7 +498,8 @@ class DisplayGuard:
             self.journal.unlink(missing_ok=True)
 
     def status(self):
-        return {'display_available': not self.extended, 'extended_display': self.extended, 'display_on': self.hardware.brightness() > 0,
+        return {'display_available': not self.extended, 'extended_display': self.extended,
+            'display_on': getattr(self.hardware, 'display_on', lambda: self.hardware.brightness() > 0)(),
             'logical_size': getattr(self.hardware, 'logical_size', None),
             'phone_primary': bool(getattr(self.hardware, 'phone_primary', lambda: False)())}
 

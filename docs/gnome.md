@@ -12,7 +12,7 @@ Enable GNOME's **AppIndicator and KStatusNotifierItem Support** extension (`appi
 
 Both menus expose the same actions:
 
-- Send files or a link, start a new message, browse phone files, open the last received file, or open Photos, Notifications and Calls.
+- Send files or a link, start a new message, browse phone files, open the last received file, or open Photos and Notifications.
 - Find or lock the phone, choose Ring/Vibrate/Silent/DND, request hotspot on/off, disconnect an exact phone-reported Bluetooth device, switch the selected phone and refresh connections.
 - Choose a phone or laptop player, play/pause/skip, mute either device or adjust its volume by 10%, stream audio in either direction, stop streaming, and choose Automatic/Wi-Fi/Bluetooth audio transport.
 - View the phone screen, share the computer for viewing or control, use the phone as an extra or main display, stop sharing, and restore or turn off the laptop display when supported by the active session. Existing capture/remote-input consent still applies.
@@ -32,21 +32,29 @@ Android applies received text automatically. Background phone-to-computer sendin
 
 ## Screen sharing
 
-Install the GNOME portal backend, PipeWire GStreamer source and JPEG/video plugins. Choose **View and control computer screen** on the phone and approve a display and mouse/keyboard access in GNOME's chooser. A live GNOME 50 Wayland capture with keyboard/mouse approval produced a valid JPEG on 28 October 2026; phone rendering and physical input still require a connected phone to validate.
-
-The daemon retrieves the graphical environment from the user service manager if it started before the desktop session. KDE's unattended permission and physical display-off mirror are KDE-specific; leave the display-off option disabled on GNOME. Ordinary approved screen sharing is independent of that option.
-
-## Notifications and call controls
-
-Enable phone notification-listener access and Unity mirroring on Android, plus Unity banners in GNOME Settings → Notifications. New phone notifications create native desktop alerts. Existing notification-list snapshots remain quiet. Desktop notification clicks forward GNOME's activation token to the verified GTK launcher so their target window can receive focus.
-
-Bluetooth call control requires oFono and WirePlumber configuration on GNOME as well as KDE. Run from `Unity_Linux/`:
+Install the GNOME portal backend, PipeWire GStreamer source and JPEG/video plugins. Ordinary sharing uses GNOME's display and keyboard/mouse approval chooser. To allow your paired phone to start sharing without a laptop chooser, enable Unity's unattended mode once from the logged-in GNOME Wayland session:
 
 ```sh
-./scripts/setup-bluetooth-calls.sh
+python3 ~/.local/libexec/unity/setup-screen-sharing.py
 ```
 
-This command requests administrator authentication to install/enable oFono and briefly restarts WirePlumber. Stop computer call audio before running it. Reconnect the phone in Bluetooth settings, enable its Calls profile and choose that phone in Unity → Calls. Enable Android Call management and its normal permissions. Live HFP call state drives the call-control popup; without the backend, those controls cannot operate. GNOME manages foreground focus and window stacking; the KDE **keep above** setup script does not apply to GNOME.
+Choose **View and control computer screen** on the phone for mirroring, or **Use phone as main display** to switch off the laptop panel. Main-display mode creates a temporary virtual monitor, waits for a decoded frame in the visible phone viewer, then makes that monitor primary and disables the physical panel through Mutter DisplayConfig. Extended-display mode keeps the laptop on. No Android update is needed with an existing main-display-capable companion.
+
+The grant is scoped to `org.unityconnect.Unity.Screen` in the `unity-authorized/gnome-screen-sharing` permission-store entry. After that explicit opt-in, Unity uses Mutter's native sessions. Pairing, the active encrypted connection and both screen-feature policies still apply. GNOME's sharing indicator remains visible. Disable unattended mode for future sessions with `python3 ~/.local/libexec/unity/setup-screen-sharing.py --disable`; stop an existing share separately.
+
+The native worker restores the panel before removing the virtual monitor, even when its launcher is killed. The independent five-second heartbeat lease also restores it when delivered frames stop. The daemon retrieves the graphical environment from the user service manager if it started before the desktop session.
+
+On some AMD/KMS laptops, removing eDP from GNOME's logical layout leaves the driver displaying a frozen frame. Unity checks `/sys/class/drm` and uses GNOME's physical power-saving mode when necessary, while the virtual monitor keeps streaming. This fallback is used only when no other physical monitor is active. With other monitors active, an unsupported panel-only shutoff reports an error and restores the layout. The original power mode is journaled and restored with the layout; no brightness setting is changed.
+
+On 2 November 2026, real Fedora 44 / GNOME 50.6 checks decoded live JPEG frames without a chooser, required kernel eDP `disabled` / DPMS `Off`, verified a virtual primary monitor, received further frames and accepted normalized pointer input. Normal shutdown, forced launcher termination and heartbeat expiry restored the original layout and power state and removed the virtual monitor. After the driver power fix, the user confirmed a live desktop on the paired Samsung phone and a fully dark laptop panel. The real daemon reported `streaming`, `phone_primary: true`, `display_on: false`, no display error, and the kernel independently reported eDP `disabled` / DPMS `Off`. Phone touch latency is a separate check. Mutter's native APIs are private and may need updates for future releases: [ScreenCast](https://github.com/GNOME/mutter/blob/main/data/dbus-interfaces/org.gnome.Mutter.ScreenCast.xml), [RemoteDesktop](https://github.com/GNOME/mutter/blob/main/data/dbus-interfaces/org.gnome.Mutter.RemoteDesktop.xml).
+
+## Notifications and Unity Phone
+
+Enable Android notification-listener access and Unity mirroring for ordinary app notifications. New notifications create GNOME alerts; list snapshots remain quiet. Notification clicks forward the GNOME activation token to the verified Unity launcher.
+
+Call windows and call notifications belong exclusively to the separate **Unity Phone** libadwaita application (`unity-phone`). Unity provides its authenticated communication and pairing. Install Unity Phone 1.1.0 and Unity 0.1.43 on Android, choose Unity Phone as the default Android Phone app, allow its permissions and companion access, then enable the bridge from Linux Phone Settings. All available Android call actions and audio endpoints appear in Phone's popup. No oFono setup is required for call state or controls.
+
+Optional computer audio uses the existing Bluetooth hands-free transport. If it needs setup, run `./scripts/setup-bluetooth-calls.sh`, then pair and enable the phone's Calls profile. That setup needs administrator authentication and briefly restarts WirePlumber. Choose audio devices inside Unity Phone, not the main Unity app. GNOME controls foreground focus and stacking.
 
 ## Reconnection
 

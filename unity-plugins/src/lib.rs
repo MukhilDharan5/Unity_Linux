@@ -19,6 +19,7 @@ pub mod network;
 pub mod notification_actions;
 pub mod notifications;
 pub mod pairing;
+pub mod phone;
 pub mod phone_connectivity;
 pub mod photos;
 pub mod previews;
@@ -26,9 +27,11 @@ pub mod reconnect;
 pub mod remote_input;
 pub mod ringer;
 pub mod samsung_routines;
+pub mod scrcpy;
 pub mod screen;
 pub mod sms;
 pub mod sound;
+pub mod unlock;
 pub mod urls;
 
 pub mod transfer;
@@ -73,6 +76,8 @@ pub fn registry() -> Vec<Box<dyn Plugin>> {
         Box::new(find::Feature),
         Box::new(remote_input::Feature),
         Box::new(screen::Feature),
+        Box::new(scrcpy::Feature),
+        Box::new(unlock::Feature),
         Box::new(hotspot::Feature),
         Box::new(samsung_routines::Feature),
         Box::new(phone_connectivity::Feature),
@@ -181,11 +186,26 @@ pub fn validate_command(s: Spec, a: &str, v: &Value) -> Result<()> {
             if !matches!(source, "phone" | "desktop") {
                 bail!("invalid sound target")
             }
-            if a != "refresh"
-                && source == "desktop"
+            if matches!(a, "outputs" | "media_output") && source != "phone" {
+                bail!("phone media output only");
+            }
+            if (a != "refresh" && source == "desktop" || a == "media_output")
                 && !v["output"].as_str().is_some_and(unity_protocol::valid_id)
             {
-                bail!("invalid output identity")
+                bail!("invalid output identity");
+            }
+            let allowed: &[&str] = match a {
+                "volume" => &["source", "volume", "output"],
+                "mute" => &["source", "muted", "output"],
+                "media_output" => &["source", "output"],
+                _ => &["source"],
+            };
+            if v.as_object()
+                .unwrap()
+                .keys()
+                .any(|k| !allowed.contains(&k.as_str()))
+            {
+                bail!("unknown sound parameter");
             }
             if a == "volume" && !v["volume"].as_u64().is_some_and(|n| n <= 100) {
                 bail!("volume must be an integer from 0 to 100")
@@ -309,6 +329,35 @@ pub fn validate_event(id: &str, v: &Value) -> Result<()> {
             }
             text(v, "name", 512)?;
             text(v, "error", 512)?;
+            if let Some(output) = v.get("media_output") {
+                if !output["available"].is_boolean() {
+                    bail!("invalid phone media availability");
+                }
+                text(output, "error", 512)?;
+                if !output["selected"]
+                    .as_str()
+                    .is_some_and(|s| s.is_empty() || unity_protocol::valid_id(s))
+                {
+                    bail!("invalid selected media output");
+                }
+                let routes = output["routes"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("missing media outputs"))?;
+                if routes.len() > 64 {
+                    bail!("too many media outputs");
+                }
+                let mut ids = std::collections::HashSet::new();
+                for route in routes {
+                    let id = text(route, "id", 32)?;
+                    if !unity_protocol::valid_id(id)
+                        || !ids.insert(id)
+                        || !route["selected"].is_boolean()
+                    {
+                        bail!("invalid media output");
+                    }
+                    text(route, "name", 512)?;
+                }
+            }
         }
         "media" => {
             if v["kind"] == "artwork" {
@@ -451,7 +500,7 @@ mod tests {
     }
     #[test]
     fn all_requirements_have_modules() {
-        assert_eq!(registry().len(), 28);
+        assert_eq!(registry().len(), 30);
         let mut ids = std::collections::HashSet::new();
         for p in registry() {
             assert!(ids.insert(p.spec().id));

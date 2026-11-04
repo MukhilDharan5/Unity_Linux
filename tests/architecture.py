@@ -23,6 +23,8 @@ with tempfile.TemporaryDirectory(prefix='unity-install-test-') as tmp:
     subprocess.check_call(['python3', 'scripts/install.py', '--debug', '--prefix', str(prefix),
                            '--firefox-manifest-dir', str(prefix / 'firefox-hosts')], cwd=root)
     daemon = prefix / 'libexec/unity/unityd'
+    for asset in ('scrcpy.png', 'disconnected.png'):
+        assert (prefix / 'libexec/unity/scrcpy' / asset).is_file(), f'Missing upstream scrcpy asset: {asset}'
     before = daemon.stat()
     subprocess.check_call(['python3', 'scripts/uninstall-gtk.py', '--prefix', str(prefix)], cwd=root)
     assert daemon.exists() and daemon.stat().st_mtime == before.st_mtime

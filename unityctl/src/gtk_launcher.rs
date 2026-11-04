@@ -9,13 +9,19 @@ use std::{
 use tokio::process::Command;
 use unity_ipc::BUS;
 
-fn checked_script(executable: &Path) -> Result<PathBuf> {
+fn checked_script(executable: &Path, phone: bool, messages: bool) -> Result<PathBuf> {
     let prefix = executable
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
         .context("unityctl must be installed under libexec/unity")?;
-    let script = prefix.join("share/unity/unity.py");
+    let script = prefix.join(if messages {
+        "share/unity-messages/unity_messages.py"
+    } else if phone {
+        "share/unity-phone/unity_phone.py"
+    } else {
+        "share/unity/unity.py"
+    });
     let metadata = std::fs::symlink_metadata(&script)
         .context("GTK client is not installed; install the unity-gtk component")?;
     if !metadata.is_file()
@@ -77,8 +83,12 @@ pub async fn launch(
     bus: &zbus::Connection,
     manager: &zbus::Proxy<'_>,
     target: Option<(&str, &str)>,
+    recipient: Option<&str>,
 ) -> Result<()> {
-    let script = checked_script(&std::env::current_exe()?)?;
+    let phone =
+        target.is_some_and(|(option, _)| option == "unity-phone" || option == "phone-background");
+    let messages = target.is_some_and(|(option, _)| option == "unity-messages" || option == "open-messages");
+    let script = checked_script(&std::env::current_exe()?, phone, messages)?;
     // Subscribe before spawning: RequestAccess can arrive before spawn returns.
     let mut changes = manager.receive_signal("AccessRequested").await?;
     let dbus = zbus::fdo::DBusProxy::new(bus).await?;
@@ -86,7 +96,18 @@ pub async fn launch(
     let mut command = Command::new("/usr/bin/python3");
     command.arg(script).kill_on_drop(true);
     if let Some((option, device)) = target {
-        command.arg(format!("--{option}={device}"));
+        if messages {
+            if !device.is_empty() { command.arg(format!("--device={device}")); }
+        } else if option == "phone-background" {
+            command.arg("--background");
+        } else if option == "unity-phone" {
+            command.arg(format!("--device={device}"));
+        } else {
+            command.arg(format!("--{option}={device}"));
+        }
+    }
+    if let Some(number) = recipient {
+        command.arg(format!("--recipient={number}"));
     }
     let mut child = command.spawn()?;
     let pid = child.id().context("GTK child has no PID")?;
@@ -132,12 +153,12 @@ mod tests {
         std::fs::write(&script, "pass").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(checked_script(&executable).unwrap(), script);
+        assert_eq!(checked_script(&executable, false, false).unwrap(), script);
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(checked_script(&executable).is_err());
+        assert!(checked_script(&executable, false, false).is_err());
         std::fs::remove_file(&script).unwrap();
         std::os::unix::fs::symlink("/usr/bin/python3", &script).unwrap();
-        assert!(checked_script(&executable).is_err());
+        assert!(checked_script(&executable, false, false).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

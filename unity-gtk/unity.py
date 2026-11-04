@@ -113,11 +113,6 @@ CSS = '''
 .photo-tile:hover { border-color: alpha(@accent_bg_color, 0.8); }
 .photo-info { padding: 10px 12px; }
 .gallery flowboxchild { padding: 0; }
-.thread-row { padding: 12px; }
-.message-bubble { padding: 12px 16px; border-radius: 16px; background: @card_bg_color; border: 1px solid alpha(@window_fg_color, 0.10); }
-.message-outgoing { background: alpha(@accent_bg_color, 0.13); border-color: alpha(@accent_bg_color, 0.22); }
-.conversation-pane { border-right: 1px solid alpha(@window_fg_color, 0.10); }
-.composer { padding: 12px; border-top: 1px solid alpha(@window_fg_color, 0.10); }
 .player-control { min-width: 40px; min-height: 40px; }
 .player-primary { min-width: 56px; min-height: 56px; border-radius: 50%; }
 .unity-sidebar row { margin: 2px 8px; border-radius: 10px; }
@@ -253,108 +248,6 @@ def call_duration(seconds):
     hours, minutes = divmod(minutes, 60)
     return f'{hours}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes:02d}:{seconds:02d}'
 
-
-class CallPanel(Gtk.Box):
-    """The app and desktop popup share the same call actions and audio routing."""
-    def __init__(self, owner, computer_selectors=False):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.owner, self.signature, self.timers = owner, None, []
-        self.cards = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.append(self.cards)
-        self.audio_group = Adw.PreferencesGroup()
-        self.append(self.audio_group)
-        self.route_row = Adw.ActionRow(title='Call audio')
-        self.route_row.set_subtitle_lines(3)
-        self.route_button = Gtk.MenuButton(label='Phone', valign=Gtk.Align.CENTER)
-        self.route_row.add_suffix(self.route_button)
-        self.audio_group.add(self.route_row)
-        self.mute_button = Gtk.Button(label='Mute', valign=Gtk.Align.CENTER)
-        self.mute_button.connect('clicked', lambda *_: owner.execute('call_control', 'mute', {'muted': not owner.call_control_state.get('muted', False)}))
-        mute_row = Adw.ActionRow(title='Microphone'); mute_row.add_suffix(self.mute_button)
-        self.audio_group.add(mute_row)
-        self.output = self.microphone = None
-        if computer_selectors:
-            self.output = Adw.ComboRow(title='Computer output', model=Gtk.StringList.new(['System default']))
-            self.microphone = Adw.ComboRow(title='Computer microphone', model=Gtk.StringList.new(['System default']))
-            for field, row in [('output', self.output), ('microphone', self.microphone)]:
-                row.connect('notify::selected', owner.select_call_audio_device, field)
-                self.audio_group.add(row)
-            refresh = icon_button('view-refresh-symbolic', 'Refresh computer audio devices', owner.refresh_call_audio_devices, 'flat')
-            self.route_row.add_suffix(refresh)
-
-    def render(self, control, audio):
-        owner = self.owner
-        calls = control.get('calls', []) if owner.enabled('call_control') else []
-        ready = not control.get('reconnecting', False)
-        self.set_visible(bool(calls))
-        signature = json.dumps([control, audio, owner.enabled('call_control')], sort_keys=True)
-        if signature == self.signature:
-            return
-        self.signature = signature
-        owner.clear(self.cards); self.timers.clear()
-        for call in calls:
-            phase, cid = call.get('state'), call['id']
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            card.add_css_class('unity-card')
-            row = Adw.ActionRow(title=call.get('name') or call.get('number') or 'Unknown caller')
-            row.set_title_lines(2)
-            row.set_subtitle(' · '.join(filter(None, [call.get('number') if call.get('name') else '', {'ringing': 'Incoming call', 'dialing': 'Calling…', 'active': 'In call', 'held': 'On hold'}.get(phase, (phase or '').replace('_', ' ').title())])))
-            row.set_subtitle_lines(2)
-            timer = label('', 'title-3', valign=Gtk.Align.CENTER)
-            row.add_suffix(timer); self.timers.append((timer, call))
-            card.append(row)
-            buttons = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=6, row_spacing=6, max_children_per_line=4)
-            actions = [('Answer', 'answer'), ('Decline', 'reject')] if phase == 'ringing' else [('End call', 'hangup')]
-            if call.get('can_hold') and phase in ('active', 'held'):
-                actions.append(('Resume' if phase == 'held' else 'Hold', 'unhold' if phase == 'held' else 'hold'))
-            for title, action in actions:
-                button = Gtk.Button(label=title, sensitive=ready and phase != 'disconnecting')
-                if action in ('hangup', 'reject'): button.add_css_class('destructive-action')
-                elif action == 'answer': button.add_css_class('suggested-action')
-                button.connect('clicked', lambda _, a=action, call_id=cid: owner.execute('call_control', a, {'call_id': call_id}))
-                buttons.insert(button, -1)
-            if phase == 'active':
-                keypad = Gtk.MenuButton(label='Keypad', sensitive=ready)
-                popover = Gtk.Popover(); grid = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
-                for index, tone in enumerate('123456789*0#'):
-                    key = Gtk.Button(label=tone)
-                    key.connect('clicked', lambda _, t=tone, call_id=cid: owner.execute('call_control', 'dtmf', {'call_id': call_id, 'tone': t}, quiet=True))
-                    grid.attach(key, index % 3, index // 3, 1, 1)
-                popover.set_child(grid); keypad.set_popover(popover); buttons.insert(keypad, -1)
-            card.append(inset(buttons, 8)); self.cards.append(card)
-        self.tick()
-        computer = audio.get('state') in ('active', 'waiting')
-        routes = control.get('routes', [])
-        current = 'Computer' if computer else {'phone': 'Phone', 'speaker': 'Speakerphone', 'wired': 'Wired', 'bluetooth': 'Bluetooth'}.get(control.get('route'), 'Phone')
-        if owner.call_uses_hfp and control.get('route') == 'bluetooth': current = 'Computer'
-        self.route_button.set_label(current)
-        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        popover = Gtk.Popover(); popover.set_child(inset(choices, 6))
-        for route, title in [('phone', 'Phone earpiece'), ('speaker', 'Phone speakerphone'), ('wired', 'Phone wired headset'), ('bluetooth', 'Phone Bluetooth headset'), ('desktop', 'Computer via Bluetooth')]:
-            supported = route in routes if route != 'desktop' else 'bluetooth' in routes
-            if route == 'bluetooth' and owner.call_uses_hfp: supported = False
-            button = Gtk.Button(label=title, sensitive=supported)
-            button.add_css_class('flat')
-            button.connect('clicked', lambda _, r=route: (popover.popdown(), owner.choose_call_route(r)))
-            choices.append(button)
-        self.route_button.set_popover(popover)
-        self.route_button.set_sensitive(ready and any(c.get('state') in ('active', 'held') for c in calls))
-        hint = audio.get('error') or control.get('error') or ''
-        if owner.call_uses_hfp and not hint:
-            hint = 'For phone speakerphone, enable phone speakerphone controls in Android Unity → Features.'
-        self.route_row.set_subtitle(hint)
-        self.mute_button.set_label('Unmute' if control.get('muted') else 'Mute')
-        self.mute_button.set_sensitive(ready and any(c.get('state') == 'active' for c in calls) and (not owner.call_uses_hfp or computer))
-        for row in (self.output, self.microphone):
-            if row:
-                row.set_visible(computer)
-                row.set_sensitive(ready and owner.enabled('call_control') and not owner.call_audio_selection_pending)
-
-    def tick(self):
-        for widget, call in self.timers:
-            widget.set_label(self.owner.call_elapsed(call))
-
-
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, client_factory=Client):
         super().__init__(application=app, title='Unity', default_width=1140, default_height=780)
@@ -380,39 +273,10 @@ class Window(Adw.ApplicationWindow):
         self.last_notifications = None
         self.notification_cards = {}
         self.pending_seek = None
-        self.messages_loaded = self.photos_loaded = False
-        self.sms_revision = None
-        self.last_sms_id = None
-        self.message_pages = {}
-        self.call_audio_active = False
-        self.call_audio_selection = {'output': '', 'microphone': ''}
-        self.call_audio_catalog = {}
-        self.call_audio_options = {'output': [''], 'microphone': ['']}
-        self.call_audio_updating = self.call_audio_devices_pending = self.call_audio_selection_pending = False
-        self.call_audio_devices_refresh = None
-        self.call_audio_muted = False
-        self.call_phone_address = None
-        self.call_uses_hfp = False
-        self.contacts_query = ""
-        self.contacts_next = self.history_next = None
-        self.history_loaded = False
-        self.call_signature = None
-        self.call_control_state = {}
-        self.call_clock = {}
-        self.call_timer_source = None
-        self.call_popup = self.call_popup_panel = self.call_popup_toasts = None
-        self.call_popup_status = None
-        self.call_popup_empty_source = None
-        self.call_popup_dismissed = set()
-        self.call_popup_ids = set()
+        self.photos_loaded = False
         self.popup_only = False
         self.popup_device = None
         self.open_page = None
-        self.popup_has_calls = False
-        self.call_audio_waiting = None
-        self.call_audio_wait_timeout = None
-        self.message_data = []
-        self.selected_address = None
         self.photo_items, self.photo_widgets, self.preview_queue = {}, {}, []
         self.preview_inflight = 0
         self.gallery_copy_supported = False
@@ -468,11 +332,8 @@ class Window(Adw.ApplicationWindow):
         self.split.set_content(Adw.NavigationPage.new(self.content_toolbar, 'Overview'))
         self.pages = {}
         self.build_pages()
-        # Libadwaita activates one matching breakpoint. The narrower condition
-        # must come last and collapse both navigation views together.
         bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 760sp'))
         bp.add_setter(self.split, 'collapsed', True)
-        bp.add_setter(self.message_split, 'collapsed', True)
         bp.add_setter(self.media_heading, 'visible', False)
         bp.add_setter(self.art_stack, 'width-request', 160)
         bp.add_setter(self.art_stack, 'height-request', 160)
@@ -480,7 +341,7 @@ class Window(Adw.ApplicationWindow):
         self.add_breakpoint(bp)
         self.render({})
         self.client = client_factory(self.changed, self.error)
-        self.connect('close-request', self.close_main_call_window)
+        self.connect('close-request', self.close_main_window)
         app.update_desktop()
 
     def register_page(self, name, title, icon, widget):
@@ -608,8 +469,6 @@ class Window(Adw.ApplicationWindow):
         self.notifications_empty = self.empty('All caught up', 'Notifications from your phone will appear here.', 'preferences-system-notifications-symbolic')
         notifications.append(self.notifications_empty)
 
-        self.build_messages()
-        self.build_calls()
 
         files = self.page('files', 'Files', 'folder-symbolic')
         self.heading(files, 'Move files between devices', 'Drop files anywhere in Unity to select them, or choose files below.')
@@ -728,6 +587,17 @@ class Window(Adw.ApplicationWindow):
             box.append(hint)
             sound_group.add(box)
             self.sound_widgets[source] = {'scale': scale, 'mute': mute, 'level': level, 'hint': hint}
+        outputs_group = self.group(media, 'Phone media output', 'Choose where normal phone music and videos play. Call audio is managed in Unity Phone.')
+        self.phone_media_output = Adw.ComboRow(title='Output device',model=Gtk.StringList.new(['Connect your phone']))
+        self.phone_media_output_options = []
+        self.phone_media_output_signature = None
+        self.phone_media_output_pending = False
+        self.phone_media_output_apply = Gtk.Button(label='Use output',valign=Gtk.Align.CENTER)
+        self.phone_media_output_apply.connect('clicked',self.select_phone_media_output)
+        self.phone_media_output.add_suffix(self.phone_media_output_apply)
+        refresh_output = icon_button('view-refresh-symbolic','Refresh phone media outputs',lambda *_:self.execute('sound','outputs',{'source':'phone'},done=lambda _:None),'flat')
+        self.phone_media_output.add_suffix(refresh_output)
+        outputs_group.add(self.phone_media_output)
         self.media_heading = self.heading(media, 'Now playing', 'Choose a player on your laptop or phone.')
         players_group = self.group(media, 'Players')
         self.media_picker = Adw.ComboRow(title='Player', model=Gtk.StringList.new(['No active players']))
@@ -818,9 +688,26 @@ class Window(Adw.ApplicationWindow):
         lock = self.group(remote, 'Device locking')
         self.lock_phone_button = self.button(lock, 'Lock this phone', 'Lock phone',
             lambda *_: self.execute('lock', 'lock'), 'Enable Remote device locking and activate phone locking in Android’s Features page.')
-        screens = self.group(remote, 'Screen sharing', 'Approve capture on the device sharing its screen each time.')
+        self.unlock_phone_button = self.button(lock, 'Wake and unlock phone', 'Unlock',
+            lambda *_: self.unlock_phone(),
+            'Uses your saved credential when configured. Enable Wake and unlock phone in Android Features.')
+        self.unlock_setup_button = self.button(lock, 'Automatic phone unlock', 'Set up', lambda *_: self.setup_phone_unlock(),
+            'Save or remove this phone’s PIN/password in your desktop keyring.')
+        self.unlock_pending = False
+        self.mirror_pending = False
+        mirror = self.group(remote, 'Screen sharing', 'Start Shizuku and enable Phone screen and control (scrcpy) in Android Features. No repeated capture prompt.')
+        self.scrcpy_control = Adw.SwitchRow(title='Control phone from laptop', subtitle='Use the laptop keyboard, mouse and touchpad in the scrcpy window.')
+        self.scrcpy_control.set_active(True)
+        mirror.add(self.scrcpy_control)
+        self.scrcpy_start = self.button(mirror, 'Phone screen → computer', 'Open scrcpy',
+            lambda *_: self.start_screen('phone'))
+        self.scrcpy_stop = self.button(mirror, 'End phone screen sharing', 'Stop', lambda *_: self.stop_screen_sharing())
+        self.scrcpy_status = Adw.ActionRow(title='scrcpy stopped')
+        mirror.add(self.scrcpy_status)
+        self.scrcpy_state = {}
+        screens = self.group(remote, 'Computer screen and compatibility modes', 'Desktop capture asks for approval unless unattended sharing is configured on GNOME or KDE. Phone compatibility capture asks each time.')
         self.share_desktop_button = self.button(screens, 'Computer screen → phone', 'Share', lambda *_: self.start_screen('desktop'))
-        self.screen_control_switch = Adw.SwitchRow(title='Control computer from phone', subtitle='Allow keyboard and mouse access in the desktop sharing chooser.')
+        self.screen_control_switch = Adw.SwitchRow(title='Control computer from phone', subtitle='Share keyboard and mouse access through desktop approval or configured unattended sharing.')
         self.screen_control_switch.set_active(True)
         screens.add(self.screen_control_switch)
         self.screen_blank_switch = Adw.SwitchRow(title='Use phone as main display', subtitle='Make the phone the primary monitor and disable the laptop panel after the viewer opens. Restore the previous display layout when sharing stops.')
@@ -836,8 +723,8 @@ class Window(Adw.ApplicationWindow):
             self.screen_blank_switch.set_sensitive(row.get_active())
             if not row.get_active(): self.screen_blank_switch.set_active(False)
         self.screen_control_switch.connect('notify::active', control_changed)
-        self.view_phone_button = self.button(screens, 'Phone screen → computer', 'View', lambda *_: self.start_screen('phone'))
-        self.stop_screen_button = self.button(screens, 'End screen sharing', 'Stop', lambda *_: self.execute('screen', 'stop'))
+        self.view_phone_button = self.button(screens, 'Phone screen with Android approval', 'View', lambda *_: self.start_legacy_phone_screen())
+        self.stop_screen_button = self.button(screens, 'End screen sharing', 'Stop', lambda *_: self.stop_screen_sharing())
         self.laptop_display_button = self.button(screens, 'Laptop display', 'Turn off', self.toggle_laptop_display,
             'Restore the display at any time. Ending sharing or losing the connection also restores it.')
         self.screen_status = Adw.ActionRow(title='No screen share', subtitle='Enable Screen sharing in the Android Features page, then connect.')
@@ -1001,507 +888,11 @@ class Window(Adw.ApplicationWindow):
             empty.set_subtitle_lines(3)
             self.firefox_contexts.append(empty)
 
-    def build_messages(self):
-        self.message_split = Adw.NavigationSplitView(min_sidebar_width=220, max_sidebar_width=280, sidebar_width_unit=Adw.LengthUnit.SP)
-        self.register_page('messages', 'Messages', 'mail-unread-symbolic', self.message_split)
-        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 1080sp'))
-        bp.add_setter(self.message_split, 'collapsed', True)
-        self.add_breakpoint(bp)
-        threads = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        threads.add_css_class('conversation-pane')
-        header = Adw.HeaderBar(title_widget=Adw.WindowTitle(title='Conversations'))
-        header.set_show_end_title_buttons(False)
-        header.set_show_start_title_buttons(False)
-        self.message_refresh = icon_button('view-refresh-symbolic', 'Refresh messages', lambda *_: self.load_messages(True), 'flat')
-        self.new_message = icon_button('list-add-symbolic', 'New message', self.compose_message, 'flat')
-        header.pack_start(self.message_refresh)
-        header.pack_end(self.new_message)
-        threads.append(header)
-        self.message_search = Gtk.SearchEntry(placeholder_text='Search conversations', margin_start=12, margin_end=12)
-        self.message_search.connect('search-changed', lambda *_: self.render_threads())
-        threads.append(self.message_search)
-        scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.threads = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
-        self.threads.connect('row-selected', self.thread_selected)
-        self.threads.add_css_class('navigation-sidebar')
-        scroll.set_child(self.threads)
-        threads.append(scroll)
-        self.message_hint = inset(label('Open Messages to load conversations.', 'dim-label', wrap=True), 12)
-        self.message_hint.add_css_class('caption')
-        threads.append(self.message_hint)
-        self.message_more = Gtk.Button(label='More conversations', visible=False, margin_start=12, margin_end=12)
-        self.message_more.connect('clicked',lambda *_: self.load_messages(offset=self.message_pages.get(None),append=True))
-        threads.append(self.message_more)
-        self.message_split.set_sidebar(Adw.NavigationPage.new(threads, 'Messages'))
-        chat = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.chat_title = Adw.WindowTitle(title='Choose a conversation')
-        chat_header = Adw.HeaderBar(title_widget=self.chat_title)
-        chat_header.set_show_end_title_buttons(False)
-        chat_header.set_show_start_title_buttons(False)
-        chat.append(chat_header)
-        self.message_scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.message_bubbles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
-                                       margin_start=18, margin_end=18, margin_top=18, margin_bottom=18)
-        self.message_scroll.set_child(self.message_bubbles)
-        chat.append(self.message_scroll)
-        self.conversation_more = Gtk.Button(label='Load older messages', visible=False)
-        self.conversation_more.connect('clicked',lambda *_: self.load_messages(address=self.selected_address,offset=self.message_pages.get(self.selected_address),append=True))
-        chat.append(self.conversation_more)
-        self.composer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self.composer.add_css_class('composer')
-        self.sms_address = Gtk.Entry(placeholder_text='Phone number', tooltip_text='Recipient phone number')
-        self.composer.append(self.sms_address)
-        body = Gtk.Box(spacing=10)
-        body_scroll = Gtk.ScrolledWindow(min_content_height=54, max_content_height=120, propagate_natural_height=True, hexpand=True)
-        self.sms_body = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10, left_margin=12, right_margin=12)
-        self.sms_body.set_tooltip_text('Message text')
-        body_scroll.set_child(self.sms_body)
-        body.append(body_scroll)
-        self.sms_button = icon_button('send-to-symbolic', 'Send SMS', self.send_message, 'suggested-action')
-        body.append(self.sms_button)
-        self.composer.append(body)
-        self.send_hint = label('SMS sends may incur carrier charges.', 'dim-label', wrap=True)
-        self.send_hint.add_css_class('caption')
-        self.composer.append(self.send_hint)
-        chat.append(self.composer)
-        self.message_split.set_content(Adw.NavigationPage.new(chat, 'Conversation'))
-
-    def build_calls(self):
-        calls = self.page('calls', 'Calls', 'call-start-symbolic')
-        self.heading(calls, 'Phone calls', 'Enable Call management on your phone. Phone speakerphone controls also need the optional Phone app setup in Android Unity → Features.')
-        cg = self.group(calls, 'Current calls')
-        self.call_row = Adw.ActionRow(title='No active call')
-        self.call_phone_button = Gtk.Button(label='Choose call phone', valign=Gtk.Align.CENTER)
-        self.call_phone_button.connect('clicked', self.choose_call_phone)
-        self.call_row.add_suffix(self.call_phone_button)
-        cg.add(self.call_row)
-        self.active_calls = CallPanel(self)
-        calls.append(self.active_calls)
-        self.call_popup_button = Gtk.Button(label='Show call controls', visible=False)
-        self.call_popup_button.connect('clicked', lambda *_: self.show_call_popup(force=True))
-        calls.append(self.call_popup_button)
-        cg = self.group(calls, 'Computer call audio')
-        self.call_audio_row = Adw.ActionRow(title='Audio on phone', subtitle='PC audio requires Bluetooth hands-free support and a connected phone.')
-        cg.add(self.call_audio_row)
-        self.call_audio_button = Gtk.Button(label='Use computer', valign=Gtk.Align.CENTER)
-        self.call_audio_button.connect('clicked', self.desktop_call_audio)
-        self.call_audio_row.add_suffix(self.call_audio_button)
-        self.call_audio_refresh = icon_button('view-refresh-symbolic', 'Refresh call audio devices', self.refresh_call_audio_devices, 'flat')
-        self.call_audio_row.add_suffix(self.call_audio_refresh)
-        self.call_audio_mute = Gtk.Button(label='Mute microphone', valign=Gtk.Align.CENTER, visible=False)
-        self.call_audio_mute.connect('clicked', lambda *_: self.execute('call_control', 'audio_mute', {'muted': not self.call_audio_muted}))
-        self.call_audio_mute_row = Adw.ActionRow(title='Computer microphone', visible=False)
-        self.call_audio_mute_row.add_suffix(self.call_audio_mute)
-        self.call_output = Adw.ComboRow(title='Call output', model=Gtk.StringList.new(['System default']))
-        self.call_microphone = Adw.ComboRow(title='Call microphone', model=Gtk.StringList.new(['System default']))
-        self.call_output.set_subtitle('Follows sound settings. Select headphones for listening.')
-        self.call_microphone.set_subtitle('A Bluetooth microphone uses hands-free mode and may reduce playback quality.')
-        for field, row in [('output', self.call_output), ('microphone', self.call_microphone)]:
-            row.set_subtitle_lines(2)
-            row.connect('notify::selected', self.select_call_audio_device, field)
-            cg.add(row)
-        cg.add(self.call_audio_mute_row)
-        dial = self.group(calls, 'Dial a number')
-        self.call_number = Gtk.Entry(placeholder_text='Phone number, including country code', input_purpose=Gtk.InputPurpose.PHONE)
-        dial.add(self.call_number)
-        keypad = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
-        for index, tone in enumerate('123456789*0#'):
-            button = Gtk.Button(label=tone)
-            button.connect('clicked', lambda _, t=tone: self.call_number.set_text(self.call_number.get_text() + t))
-            keypad.attach(button, index % 3, index // 3, 1, 1)
-        dial.add(keypad)
-        self.dial_button = self.button(dial, 'Start call', 'Call', self.dial_call)
-        self.call_number.connect('activate', self.dial_call)
-        contacts = self.group(calls, 'Contacts')
-        self.contact_query = Gtk.SearchEntry(placeholder_text='Search name or phone number')
-        self.contact_query.connect('activate', lambda *_: self.load_contacts())
-        contacts.add(self.contact_query)
-        self.contact_search_button = self.button(contacts, 'Search your phone', 'Search', lambda *_: self.load_contacts())
-        self.call_contacts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        contacts.add(self.call_contacts)
-        self.contact_more = Gtk.Button(label='More contacts', visible=False)
-        self.contact_more.connect('clicked', lambda *_: self.load_contacts(True))
-        contacts.add(self.contact_more)
-        recent = self.group(calls, 'Recent calls', 'Calls from the past 90 days. History is managed on your phone.')
-        self.history_refresh = self.button(recent, 'Call history', 'Refresh', lambda *_: self.load_call_history())
-        self.call_history = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        recent.add(self.call_history)
-        self.history_more = Gtk.Button(label='More calls', visible=False)
-        self.history_more.connect('clicked', lambda *_: self.load_call_history(True))
-        recent.add(self.history_more)
-
-    def dial_call(self, *_):
-        number = self.call_number.get_text().strip()
-        if not number:
-            self.error('Enter a phone number.'); return
-        self.execute('call_control', 'dial', {'number': number}, done=lambda result: self.toasts.add_toast(Adw.Toast(title='Call requested on phone.')) if result else None)
-
-    def call_entry(self, box, name, number, subtitle=''):
-        row = Adw.ActionRow(title=name or number or 'Unknown caller', subtitle=' · '.join(filter(None, [number if name else '', subtitle])))
-        row.set_subtitle_lines(2)
-        button = Gtk.Button(label='Select', valign=Gtk.Align.CENTER)
-        button.connect('clicked', lambda *_: self.call_number.set_text(number))
-        row.add_suffix(button); box.append(row)
-
-    def load_contacts(self, more=False):
-        query = self.contact_query.get_text().strip()
-        if more and self.contacts_query != query: more = False
-        offset = self.contacts_next if more else 0
-        self.contacts_query = query
-        def loaded(result):
-            if result is None or query != self.contact_query.get_text().strip(): return
-            if not more: self.clear(self.call_contacts)
-            for contact in result.get('contacts', []): self.call_entry(self.call_contacts, contact.get('name'), contact.get('number', ''))
-            self.contacts_next = result.get('next_offset')
-            self.contact_more.set_visible(self.contacts_next is not None)
-        self.execute('call_control', 'contacts', {'query': query, 'offset': offset or 0}, done=loaded)
-
-    def load_call_history(self, more=False):
-        self.history_loaded = True
-        offset = self.history_next if more else 0
-        def loaded(result):
-            if result is None: return
-            if not more: self.clear(self.call_history)
-            for call in result.get('calls', []):
-                direction = {1:'Incoming', 2:'Outgoing', 3:'Missed', 4:'Voicemail', 5:'Rejected', 6:'Blocked', 7:'Answered elsewhere'}.get(call.get('type'), 'Call')
-                self.call_entry(self.call_history, call.get('name'), call.get('number', ''), f"{direction} · {timestamp(call.get('timestamp'), True)}")
-            self.history_next = result.get('next_offset')
-            self.history_more.set_visible(self.history_next is not None)
-        self.execute('call_control', 'history', {'offset': offset or 0}, done=loaded)
-
-    def render_calls(self, state, connected=True):
-        control = state.get('call_control', {})
-        previous = self.call_control_state
-        if previous.get('reconnecting') and not control.get('reconnecting') and previous.get('address') == control.get('address'):
-            # The service owns fresh IDs after restart. Carry only display
-            # elapsed time across an unambiguous match, never the old action ID.
-            old_calls, new_calls = previous.get('calls', []), control.get('calls', [])
-            for call in new_calls:
-                candidates = [old for old in old_calls if old.get('number') == call.get('number')]
-                peers = [new for new in new_calls if new.get('number') == call.get('number')]
-                if len(candidates) == len(peers) == 1:
-                    clock = self.call_clock.get((self.path, candidates[0]['id']))
-                    if clock:
-                        self.call_clock[(self.path, call['id'])] = (call.get('connect_time') or 0, clock[1], clock[2])
-        self.call_uses_hfp = control.get('backend') == 'bluetooth_hfp'
-        self.call_phone_address = control.get('address')
-        self.call_phone_button.set_sensitive(self.enabled('call_control'))
-        self.call_phone_button.set_visible(self.call_uses_hfp)
-        calls = control.get('calls', [])
-        old = state.get('call_notifications', {})
-        self.call_row.set_title(f'{len(calls)} current call(s)' if calls else {'ringing':'Incoming call', 'offhook':'Call in progress'}.get(old.get('state'), 'No active call'))
-        self.call_row.set_subtitle(control.get('error') or ('' if calls else (old.get('number') or self.capabilities.get('call_control', {}).get('reason', ''))))
-        self.call_row.set_subtitle_lines(3)
-        self.call_control_state = control
-        if self.call_audio_waiting:
-            device, generation, address = self.call_audio_waiting
-            if self.call_uses_hfp or device != self.path or generation != self.generation or not self.enabled('call_control') or not any(c.get('state') == 'active' for c in calls):
-                self.cancel_call_audio_wait()
-            elif control.get('route') == 'bluetooth':
-                self.cancel_call_audio_wait()
-                self.start_call_audio(address)
-        self.update_call_popup(control, state.get('call_audio', {}), connected)
-        audio = state.get('call_audio', {})
-        active = audio.get('state') in ('active', 'waiting')
-        self.call_audio_active = active
-        self.call_audio_muted = audio.get('muted', False)
-        if active and not self.call_audio_selection_pending:
-            self.call_audio_selection = {field: audio.get(field, '') for field in ('output', 'microphone')}
-            self.populate_call_audio_devices(self.call_audio_catalog)
-        self.call_audio_button.set_label('Stop computer audio' if active else 'Use computer')
-        self.call_audio_button.set_sensitive(self.enabled('call_control') and not control.get('reconnecting') and any(c.get('state') == 'active' for c in calls))
-        self.call_audio_row.set_title(('Waiting for call audio' if audio.get('state') == 'waiting' else 'Audio on computer') if active else f"Audio: {control.get('route', 'phone')}")
-        self.call_audio_row.set_subtitle(audio.get('error') or ('Device changes apply during the call.' if active else 'Choose output and microphone, then use computer audio.'))
-        self.call_audio_row.set_subtitle_lines(3)
-        self.call_audio_mute.set_visible(active)
-        self.call_audio_mute_row.set_visible(active)
-        self.call_audio_mute.set_label('Unmute microphone' if self.call_audio_muted else 'Mute microphone')
-        self.call_audio_mute.set_sensitive(self.enabled('call_control') and not control.get('reconnecting'))
-        self.call_audio_refresh.set_sensitive(self.enabled('call_control') and not self.call_audio_devices_pending)
-        for row in (self.call_output, self.call_microphone): row.set_sensitive(self.enabled('call_control') and not control.get('reconnecting') and not self.call_audio_selection_pending)
-        for button in (self.dial_button, self.contact_search_button, self.history_refresh, self.contact_more, self.history_more): button.set_sensitive(self.enabled('call_control'))
-        if not self.enabled('call_control'):
-            self.history_loaded = False
-            self.clear(self.call_contacts); self.clear(self.call_history)
-            self.contact_more.set_visible(False); self.history_more.set_visible(False)
-
-    def desktop_call_audio(self, *_):
-        if self.call_audio_active:
-            self.execute('call_control','audio_stop',done=lambda result:self.execute('call_control','route',{'route':'phone'}) if result else None); return
-        if self.call_uses_hfp and self.call_phone_address:
-            address = self.call_phone_address
-            self.execute('call_control','route',{'route':'desktop'},done=lambda result: self.start_call_audio(address) if result is not None else None)
-            return
-        def devices(result):
-            if result is None: return
-            phones = result.get('devices', [])
-            self.populate_call_audio_devices(result)
-            if not phones:
-                self.error('No phone hands-free audio gateway is connected. Pair the phone for calls in Bluetooth settings.'); return
-            if len(phones) == 1:
-                address = phones[0]['address']
-                self.execute('call_control', 'route', {'route': 'desktop'}, done=lambda result:
-                    self.start_call_audio(address) if result is not None else None)
-                return
-            dialog = Adw.MessageDialog(transient_for=self.call_popup or self, heading='Choose the paired phone', body='Choose the phone used by this Unity connection. Enable calls for this computer in the phone’s Bluetooth settings.')
-            choices = Gtk.DropDown(model=Gtk.StringList.new([f"{p['name']} · {p['address']}" for p in phones]))
-            dialog.set_extra_child(choices); dialog.add_response('cancel','Cancel'); dialog.add_response('connect','Use computer'); dialog.set_response_appearance('connect',Adw.ResponseAppearance.SUGGESTED)
-            path, generation = self.path, self.generation
-            def response(_, answer):
-                if answer != 'connect' or self.path != path or self.generation != generation: return
-                address = phones[choices.get_selected()]['address']
-                def routed(result):
-                    if result is None: return
-                    # Android acknowledges the request before its route callback. Refresh
-                    # the snapshot, then let the user retry if Bluetooth has not settled.
-                    self.execute('call_control','refresh',done=lambda _: self.start_call_audio(address))
-                self.execute('call_control','route',{'route':'desktop'},done=routed)
-            dialog.connect('response',response); dialog.present()
-        self.execute('call_control','audio_devices',done=devices)
-
-    def choose_call_route(self, route):
-        if route == 'desktop':
-            if not self.call_audio_active:
-                self.desktop_call_audio()
-            return
-        self.cancel_call_audio_wait()
-        def routed(result):
-            if result is not None:
-                self.execute('call_control', 'route', {'route': route})
-        self.execute('call_control', 'audio_stop', done=routed)
-
-    def call_elapsed(self, call):
-        if call.get('state') not in ('active', 'held', 'disconnecting'):
-            return ''
-        key = (self.path, call['id'])
-        connected = call.get('connect_time') or 0
-        if key not in self.call_clock or (connected and self.call_clock[key][0] != connected):
-            elapsed = max(0, (time.time() * 1000 - connected) / 1000) if connected else 0
-            self.call_clock[key] = (connected, time.monotonic(), elapsed)
-        _, observed, elapsed = self.call_clock[key]
-        return call_duration(elapsed + time.monotonic() - observed)
-
-    def tick_calls(self):
-        self.active_calls.tick()
-        if self.call_popup_panel:
-            self.call_popup_panel.tick()
-        return True
-
-    def update_call_popup(self, control, audio, connected=True):
-        available = connected and self.enabled('call_control')
-        calls = control.get('calls', []) if available else []
-        ids = {(self.path, c['id']) for c in calls}
-        self.call_popup_button.set_visible(bool(calls))
-        self.active_calls.render(control, audio)
-        if calls:
-            if self.call_popup_empty_source is not None:
-                GLib.source_remove(self.call_popup_empty_source); self.call_popup_empty_source = None
-            self.call_clock = {key: value for key, value in self.call_clock.items() if key in ids}
-            self.call_popup_dismissed.intersection_update(ids)
-            self.call_popup_ids = ids
-            self.popup_has_calls = True
-            if self.call_timer_source is None:
-                self.call_timer_source = GLib.timeout_add_seconds(1, self.tick_calls)
-            self.show_call_popup()
-            if self.call_popup_panel:
-                self.call_popup_status.set_label(control.get('error') or 'Reconnecting Bluetooth call controls…')
-                self.call_popup_status.set_visible(bool(control.get('reconnecting')))
-                self.call_popup_panel.render(control, audio)
-                self.call_popup.set_default_size(460, min(760, 380 + 140 * (len(calls) - 1) + (160 if audio.get('state') in ('active', 'waiting') else 0)))
-        else:
-            # HFP and asynchronous refreshes can briefly report no calls. Keep
-            # the same window through that gap, but clear all actionable data.
-            # Access loss/disconnection bypasses this confirmation immediately.
-            if available and self.popup_has_calls:
-                if self.call_popup_panel:
-                    self.call_popup_panel.render(control, audio)
-                    self.call_popup_status.set_label(control.get('error') or 'Updating call status…')
-                    self.call_popup_status.set_visible(True)
-                if self.call_popup_empty_source is None:
-                    self.call_popup_empty_source = GLib.timeout_add(2500, self.confirm_call_popup_end)
-            else:
-                self.close_call_popup()
-
-    def confirm_call_popup_end(self):
-        self.call_popup_empty_source = None
-        if not self.call_control_state.get('calls') or not self.enabled('call_control'):
-            self.close_call_popup()
-        return False
-
-    def close_call_popup(self):
-        if self.call_popup_empty_source is not None:
-            GLib.source_remove(self.call_popup_empty_source); self.call_popup_empty_source = None
-        if self.call_timer_source is not None:
-            GLib.source_remove(self.call_timer_source); self.call_timer_source = None
-        self.call_clock.clear(); self.call_popup_dismissed.clear(); self.call_popup_ids.clear()
-        if self.call_popup:
-            self.call_popup.destroy()
-        self.call_popup = self.call_popup_panel = self.call_popup_toasts = self.call_popup_status = None
-        if self.popup_has_calls and (self.popup_only or not self.get_visible()):
-            def close_if_finished():
-                if (self.call_popup is None and (not self.call_control_state.get('calls') or not self.enabled('call_control'))
-                        and not self.get_application().keep_in_background(self)):
-                    self.destroy()
-                return False
-            GLib.idle_add(close_if_finished)
-        self.popup_has_calls = False
-
-    def show_call_popup(self, force=False):
-        ids = {(self.path, c['id']) for c in self.call_control_state.get('calls', [])}
-        if not ids or not self.enabled('call_control') or (not force and ids.issubset(self.call_popup_dismissed)):
-            return
-        if force:
-            self.call_popup_dismissed.clear()
-        if self.call_popup is None:
-            self.call_popup = Adw.Window(application=self.get_application(), title='Unity · Call controls', default_width=460, default_height=380)
-            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-            self.call_popup_toasts = Adw.ToastOverlay(); self.call_popup_toasts.set_child(content)
-            self.call_popup.set_content(self.call_popup_toasts)
-            header = Adw.HeaderBar(title_widget=Adw.WindowTitle(title='Call controls', subtitle=self.devices.get(self.path, {}).get('Name', 'Your phone')))
-            open_app = Gtk.Button(label='Open app')
-            open_app.connect('clicked', lambda *_: self.open_calls_page())
-            header.pack_start(open_app); content.append(header)
-            self.call_popup_status = inset(label('Updating call status…', wrap=True, visible=False), 16)
-            content.append(self.call_popup_status)
-            self.call_popup_panel = CallPanel(self, computer_selectors=True)
-            scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-            scroll.set_child(inset(self.call_popup_panel, 16)); content.append(scroll)
-            self.call_popup_panel.render(self.call_control_state, {})
-            self.populate_call_audio_devices(self.call_audio_catalog)
-            self.call_popup.connect('close-request', self.dismiss_call_popup)
-            self.call_popup.present()
-            GLib.idle_add(lambda: (self.refresh_call_audio_devices(), False)[1])
-        elif force:
-            self.call_popup.present()
-
-    def dismiss_call_popup(self, *_):
-        self.call_popup_dismissed.update(self.call_popup_ids)
-        self.call_popup = self.call_popup_panel = self.call_popup_toasts = self.call_popup_status = None
-        if self.popup_only or not self.get_visible():
-            if self.call_popup_empty_source is not None:
-                GLib.source_remove(self.call_popup_empty_source); self.call_popup_empty_source = None
-            if self.call_timer_source is not None:
-                GLib.source_remove(self.call_timer_source); self.call_timer_source = None
-            if not self.get_application().keep_in_background(self):
-                self.destroy()
-        return False
-
-    def close_main_call_window(self, *_):
+    def close_main_window(self, *_):
         if self.get_application().keep_in_background(self):
             self.set_visible(False)
             return True
-        if self.call_popup and self.call_popup.get_visible():
-            self.set_visible(False)
-            return True
-        if self.call_timer_source is not None:
-            GLib.source_remove(self.call_timer_source); self.call_timer_source = None
         return False
-
-    def open_calls_page(self):
-        self.popup_only = False
-        self.nav.select_row(self.pages['calls'])
-        self.present()
-
-    def choose_call_phone(self, *_):
-        def loaded(result):
-            if result is None: return
-            phones = result.get('devices', [])
-            if not phones:
-                self.error(result.get('error') or 'Pair your phone for Bluetooth calls, install/start oFono and enable its WirePlumber HFP backend.'); return
-            dialog = Adw.MessageDialog(transient_for=self, heading='Choose your call phone', body='Choose the phone used by this Unity connection. Enable Calls for this computer in Android Bluetooth settings. Your usual Phone app stays in use.')
-            choices = Gtk.DropDown(model=Gtk.StringList.new([f"{p.get('name') or 'Phone'} · {p['address']}" for p in phones]))
-            dialog.set_extra_child(choices); dialog.add_response('cancel', 'Cancel'); dialog.add_response('connect', 'Connect calls')
-            dialog.set_response_appearance('connect', Adw.ResponseAppearance.SUGGESTED)
-            path, generation = self.path, self.generation
-            def response(_, answer):
-                if answer == 'connect' and self.path == path and self.generation == generation:
-                    self.execute('call_control', 'hfp_select', {'address': phones[choices.get_selected()]['address']})
-            dialog.connect('response', response); dialog.present()
-        self.execute('call_control', 'hfp_devices', done=loaded, quiet=True)
-
-    def start_call_audio(self, address):
-        if not self.call_uses_hfp and self.call_control_state.get('route') != 'bluetooth':
-            self.cancel_call_audio_wait()
-            self.call_audio_waiting = (self.path, self.generation, address)
-            def expired():
-                self.call_audio_wait_timeout = None
-                self.call_audio_waiting = None
-                self.error('The phone has not switched to computer Bluetooth audio. Check that Calls is enabled for this computer, then try again.')
-                return False
-            self.call_audio_wait_timeout = GLib.timeout_add_seconds(5, expired)
-            return
-        def started(result):
-            if result is None: self.execute('call_control','route',{'route':'phone'},quiet=True)
-        self.execute('call_control','audio_start',{'address':address, **self.call_audio_selection},done=started)
-
-    def cancel_call_audio_wait(self):
-        self.call_audio_waiting = None
-        if self.call_audio_wait_timeout is not None:
-            GLib.source_remove(self.call_audio_wait_timeout)
-            self.call_audio_wait_timeout = None
-
-    def populate_call_audio_devices(self, result):
-        self.call_audio_catalog = result
-        self.call_audio_updating = True
-        try:
-            rows = [('output', 'outputs', self.call_output), ('microphone', 'microphones', self.call_microphone)]
-            if self.call_popup_panel:
-                rows += [('output', 'outputs', self.call_popup_panel.output), ('microphone', 'microphones', self.call_popup_panel.microphone)]
-            for field, key, row in rows:
-                choices = [{'id': '', 'name': 'System default'}] + result.get(key, [])
-                selected = self.call_audio_selection[field]
-                if selected not in [c['id'] for c in choices]:
-                    choices.append({'id': selected, 'name': 'Unavailable · ' + selected})
-                self.call_audio_options[field] = [c['id'] for c in choices]
-                names = [c['name'] for c in choices]
-                model = row.get_model()
-                if model is None or model.get_n_items() != len(names) or any(model.get_string(i) != name for i, name in enumerate(names)):
-                    row.set_model(Gtk.StringList.new(names))
-                index = self.call_audio_options[field].index(selected)
-                if row.get_selected() != index:
-                    row.set_selected(index)
-        finally:
-            self.call_audio_updating = False
-
-    def refresh_call_audio_devices(self, *_, automatic=False):
-        if not self.enabled('call_control') or self.call_audio_devices_pending: return
-        target = (self.path, self.generation)
-        now = time.monotonic()
-        previous = self.call_audio_devices_refresh
-        # Rendering an operation's own completion also reloads the visible page.
-        # Avoid turning that refresh into an endless chain of audio_devices calls.
-        if automatic and previous and previous[:2] == target and now - previous[2] < 15:
-            return
-        self.call_audio_devices_refresh = (*target, now)
-        self.call_audio_devices_pending = True
-        self.call_audio_refresh.set_sensitive(False)
-        def loaded(result):
-            self.call_audio_devices_pending = False
-            self.call_audio_refresh.set_sensitive(self.enabled('call_control'))
-            if result is not None: self.populate_call_audio_devices(result)
-        self.execute('call_control', 'audio_devices', done=loaded, quiet=True)
-
-    def select_call_audio_device(self, row, _, field):
-        if self.call_audio_updating: return
-        index = row.get_selected()
-        if index >= len(self.call_audio_options[field]): return
-        self.call_audio_selection[field] = self.call_audio_options[field][index]
-        # Replacing an Adw.ComboRow model during its selection notification can
-        # recurse inside GTK. Synchronize the other surface after this event.
-        GLib.idle_add(lambda: (self.populate_call_audio_devices(self.call_audio_catalog), False)[1])
-        if not self.call_audio_active: return
-        self.call_audio_selection_pending = True
-        choices = [self.call_output, self.call_microphone]
-        if self.call_popup_panel: choices += [self.call_popup_panel.output, self.call_popup_panel.microphone]
-        for choice in choices: choice.set_sensitive(False)
-        def selected(result):
-            self.call_audio_selection_pending = False
-            for choice in choices: choice.set_sensitive(self.enabled('call_control'))
-            if result is not None:
-                self.call_audio_selection = {key: result.get(key, '') for key in ('output', 'microphone')}
-                self.populate_call_audio_devices(self.call_audio_catalog)
-            else: self.changed(self.path)
-        self.execute('call_control', 'audio_select', dict(self.call_audio_selection), done=selected)
 
     def draw_pad(self, area, cr, width, height):
         cr.set_source_rgba(0.5, 0.5, 0.5, 0.10)
@@ -1535,11 +926,6 @@ class Window(Adw.ApplicationWindow):
         if page == 'photos' and self.enabled('photos'):
             self.load_photos()
             self.pump_previews()
-        elif page == 'calls' and self.enabled('call_control'):
-            if not self.history_loaded: self.load_call_history()
-            self.refresh_call_audio_devices(automatic=True)
-        elif page == 'messages' and self.enabled('sms'):
-            self.load_messages()
 
     def error(self, message):
         if self.get_application().keep_in_background(self) and not self.get_visible():
@@ -1557,8 +943,6 @@ class Window(Adw.ApplicationWindow):
             self.authorized = False
             self.render({})
             self.render_firefox('{}')
-        if self.call_popup_toasts and self.call_popup and self.call_popup.get_visible():
-            self.call_popup_toasts.add_toast(Adw.Toast(title=message))
         self.banner.set_title(message)
         self.banner.set_button_label('Retry')
         self.banner.set_revealed(True)
@@ -1581,7 +965,7 @@ class Window(Adw.ApplicationWindow):
         if not self.bus_name or self.authorized:
             return
         dialog = Adw.AlertDialog(heading='Allow Unity access?',
-            body='Unity can display phone notifications, messages, files and Firefox page summaries, and use controls such as sending SMS, playing media and restoring Firefox pages. Access applies to this app session.')
+            body='Unity can display phone notifications, files and Firefox page summaries, and use controls such as playing media and restoring Firefox pages. Access applies to this app session.')
         dialog.add_response('cancel', 'Cancel')
         dialog.add_response('allow', 'Allow access')
         dialog.set_response_appearance('allow', Adw.ResponseAppearance.SUGGESTED)
@@ -1741,9 +1125,7 @@ class Window(Adw.ApplicationWindow):
         if index < len(paths) and paths[index] != self.path:
             self.path = paths[index]
             self.capabilities = {}
-            self.call_audio_selection = {'output': '', 'microphone': ''}
-            self.call_audio_selection_pending = self.call_audio_devices_pending = False
-            self.populate_call_audio_devices({})
+            self.phone_media_output_pending = False
             self.render({})
             self.refresh()
 
@@ -1759,7 +1141,8 @@ class Window(Adw.ApplicationWindow):
                 self.cap_group.remove(row)
             self.cap_rows.clear()
             for feature, cap in self.capabilities.items():
-                row = Adw.SwitchRow(title='Phone and laptop audio' if feature == 'audio' else feature.replace('_', ' ').title(), subtitle=cap['reason'] or cap['status'].replace('_', ' '))
+                if feature in ('call_control', 'call_notifications'): continue
+                row = Adw.SwitchRow(title='Unity Messages bridge' if feature == 'sms' else 'Phone and laptop audio' if feature == 'audio' else feature.replace('_', ' ').title(), subtitle=cap['reason'] or cap['status'].replace('_', ' '))
                 row.set_subtitle_lines(3)
                 row.set_active(cap['status'] != 'disabled')
                 row.set_sensitive(self.authorized and cap['status'] in ('available', 'disabled', 'user_action_required'))
@@ -1768,9 +1151,8 @@ class Window(Adw.ApplicationWindow):
                 self.cap_group.add(row)
                 self.cap_rows.append(row)
         controls = [(self.find_button, 'find'), (self.url_button, 'urls'),
-                    (self.sms_button, 'sms'), (self.new_message, 'sms'), (self.message_refresh, 'sms'),
                     (self.photos_button, 'photos'), (self.browse_button, 'browsing'), (self.remote_button, 'remote_input'),
-                    (self.lock_phone_button, 'lock'), (self.share_desktop_button, 'screen'), (self.view_phone_button, 'screen'),
+                    (self.unlock_phone_button, 'unlock'), (self.unlock_setup_button, 'unlock'), (self.scrcpy_start, 'scrcpy'), (self.lock_phone_button, 'lock'), (self.share_desktop_button, 'screen'), (self.view_phone_button, 'screen'),
                     (self.pad, 'remote_input'), (self.ringer_button, 'ringer'), (self.hotspot_button, 'hotspot')]
         for widget, feature in controls:
             widget.set_sensitive(self.enabled(feature))
@@ -1781,9 +1163,9 @@ class Window(Adw.ApplicationWindow):
         self.render_phone_connectivity(self.phone_connectivity_state)
         self.discovery_button.set_sensitive(self.authorized)
         self.unpair_button.set_sensitive(bool(self.authorized and self.path))
-        groups = {'notifications': ['notifications'], 'messages': ['sms'], 'calls': ['call_notifications', 'call_control'],
+        groups = {'notifications': ['notifications'],
                   'files': ['files', 'browsing'], 'photos': ['photos'], 'media': ['media', 'desktop_media', 'sound', 'audio', 'ringer'],
-                  'remote': ['remote_input', 'find', 'lock', 'screen']}
+                  'remote': ['remote_input', 'find', 'lock', 'unlock', 'screen', 'scrcpy']}
         for page, features in groups.items():
             visible = any(self.capabilities.get(f, {}).get('status') in ('available', 'user_action_required') for f in features)
             if page == 'media' and 'audio' in self.capabilities:
@@ -1797,6 +1179,7 @@ class Window(Adw.ApplicationWindow):
         self.render_sound(self.sound_state)
         self.render_audio_route(self.audio_state)
         self.render_screen(self.screen_state)
+        self.render_scrcpy(self.scrcpy_state)
         self.render_file_selection()
         self.get_application().update_desktop()
 
@@ -1814,10 +1197,6 @@ class Window(Adw.ApplicationWindow):
             'lan': 'LAN connected'}.get(transport.get('kind'), 'Connected') if connected else 'Disconnected')
         self.render_battery(state.get('battery', {}) if connected else {})
         self.render_find_phone(state.get('find', {}) if connected else {})
-        self.render_calls(state if connected and self.authorized else {}, connected)
-        reports = state.get('sms', {}).get('reports', {})
-        if self.last_sms_id in reports:
-            self.send_hint.set_label({'submitted_to_modem':'Waiting for carrier reports.', 'sent':'Sent. Delivery report pending.', 'delivered':'Delivered.', 'failed':'Message failed to send.', 'delivery_failed':'Carrier reported delivery failure.'}.get(reports[self.last_sms_id].get('state'), 'Status unavailable.'))
         self.render_media_sources(state if connected else {})
         self.render_sound(state if connected else {})
         self.ringer_state = state.get('ringer', {}) if connected and self.authorized else {}
@@ -1826,6 +1205,7 @@ class Window(Adw.ApplicationWindow):
             self.audio_pending = False
         self.render_audio_route(state.get('audio', {}))
         self.render_screen(state.get('screen', {}))
+        self.render_scrcpy(state.get('scrcpy', {}))
         self.clip_receive.set_label(state.get('clipboard', {}).get('text', ''))
         self.clip_receive.set_visible(bool(self.clip_receive.get_label()))
         self.incoming_url = state.get('urls', {}).get('url')
@@ -1838,33 +1218,14 @@ class Window(Adw.ApplicationWindow):
             self.file_status.set_title('File received')
             self.file_status.set_subtitle(self.received_path.rsplit('/', 1)[-1])
         self.render_notifications(state.get('notifications', {}))
-        revision = state.get('sms', {}).get('revision')
-        if revision is not None and revision != self.sms_revision:
-            self.sms_revision = revision
-            self.messages_loaded = False
         if not connected:
             self.generation += 1
-            self.call_audio_selection_pending = self.call_audio_devices_pending = False
             if self.file_sending:
                 self.file_send_token += 1
                 self.file_sending = False
                 self.file_send_error = 'Transfer interrupted. Reconnect and send the remaining files again.'
                 self.file_status.set_title('Transfer interrupted')
-            self.messages_loaded = self.photos_loaded = False
-            self.sms_revision = None
-            self.last_sms_id = None
-            self.message_pages.clear()
-            self.message_more.set_visible(False); self.conversation_more.set_visible(False)
-            self.clear(self.call_contacts); self.clear(self.call_history)
-            self.contacts_next = self.history_next = None
-            self.history_loaded = False
-            self.message_data = []
-            self.selected_address = None
-            self.clear(self.threads)
-            self.clear(self.message_bubbles)
-            self.message_bubbles.append(self.empty('Your conversations', 'Connect your phone to view and send messages.', 'chat-symbolic'))
-            self.chat_title.set_title('Choose a conversation')
-            self.message_hint.set_label('Messages are cleared while disconnected.')
+            self.photos_loaded = False
             self.photo_items, self.photo_widgets, self.preview_queue = {}, {}, []
             self.gallery_copy_supported = False
             self.preview_inflight = 0
@@ -1872,9 +1233,6 @@ class Window(Adw.ApplicationWindow):
             self.photos_empty.set_visible(True)
             self.photo_status.set_label('Connect your phone to load previews.')
             self.clear(self.browser)
-            self.sms_address.set_text('')
-            self.sms_body.get_buffer().set_text('')
-            self.call_number.set_text(''); self.contact_query.set_text('')
         else:
             self.banner.set_revealed(False)
             self.access_row.set_subtitle('Unity has access for this app session.')
@@ -2036,11 +1394,6 @@ class Window(Adw.ApplicationWindow):
             previous = card
 
     def execute(self, feature, action, data=None, done=None, quiet=False):
-        if feature == 'call_control' and self.call_control_state.get('reconnecting') and action not in (
-                'refresh', 'dial', 'contacts', 'history', 'audio_devices', 'audio_stop', 'hfp_devices', 'hfp_select'):
-            if not quiet: self.error('Bluetooth call controls are reconnecting. Try again when connected.')
-            if done: done(None)
-            return
         if not self.path or not self.enabled(feature):
             if done:
                 done(None)
@@ -2103,143 +1456,6 @@ class Window(Adw.ApplicationWindow):
         elif not meta['quiet']:
             self.toasts.add_toast(Adw.Toast(title=result.get('reason', 'Operation completed')
                                           if op['feature'] == 'samsung_routines' else 'Operation completed'))
-
-    def load_messages(self, force=False, address=None, offset=0, append=False):
-        if not self.enabled('sms') or (self.messages_loaded and not force and address is None and not append):
-            return
-        self.messages_loaded = True
-        self.message_hint.set_label('Loading messages…')
-        payload = {'offset': offset or 0}
-        if address is not None: payload['address'] = address
-        self.execute('sms', 'list', payload,
-            done=lambda result: self.show_messages(result, address, append), quiet=True)
-
-    def show_messages(self, result, address=None, append=False):
-        if result is None:
-            self.messages_loaded = False
-            self.message_hint.set_label('Messages could not be loaded. Try Refresh.')
-            return
-        items = result.get('messages', [])
-        if append:
-            self.message_data = list({m.get('id'):m for m in self.message_data + items}.values())
-        elif address is None:
-            self.message_data = items
-        else:
-            self.message_data = [m for m in self.message_data if m.get('address') != address] + items
-        self.message_pages[address] = result.get('next_offset')
-        self.message_more.set_visible(self.message_pages.get(None) is not None)
-        self.conversation_more.set_visible(self.selected_address is not None and self.message_pages.get(self.selected_address) is not None)
-        self.render_threads()
-        if self.selected_address:
-            self.render_conversation()
-        self.message_hint.set_label(f'{len(self.message_data)} recent messages' if self.message_data else 'No messages found on your phone.')
-        if address is None and self.selected_address and not append:
-            self.load_messages(address=self.selected_address)
-
-    def render_threads(self):
-        selected = self.selected_address
-        self.clear(self.threads)
-        grouped = {}
-        for message in sorted(self.message_data, key=lambda m: m.get('timestamp', 0), reverse=True):
-            grouped.setdefault(message.get('address', 'Unknown sender'), []).append(message)
-        search = self.message_search.get_text().casefold()
-        for address, messages in grouped.items():
-            if search and search not in address.casefold() and not any(search in m.get('body', '').casefold() for m in messages):
-                continue
-            row = Gtk.ListBoxRow()
-            row.address = address
-            box = Gtk.Box(spacing=10)
-            box.add_css_class('thread-row')
-            box.append(Adw.Avatar(size=36, text=address, show_initials=True))
-            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, hexpand=True)
-            text.append(label(address, 'heading', ellipsize=Pango.EllipsizeMode.END))
-            preview = label(messages[0].get('body', '').replace('\n', ' '), 'dim-label', ellipsize=Pango.EllipsizeMode.END)
-            preview.set_max_width_chars(22)
-            text.append(preview)
-            time = label(timestamp(messages[0].get('timestamp'), True), 'dim-label')
-            time.add_css_class('caption')
-            text.append(time)
-            box.append(text)
-            row.set_child(box)
-            self.threads.append(row)
-            if address == selected:
-                self.threads.select_row(row)
-
-    def thread_selected(self, box, row):
-        if row is None or self.selected_address == row.address:
-            return
-        self.selected_address = row.address
-        self.render_conversation()
-        self.message_split.set_show_content(True)
-        self.load_messages(address=row.address)
-
-    def render_conversation(self):
-        self.chat_title.set_title(self.selected_address or 'New message')
-        self.sms_address.set_text(self.selected_address or '')
-        self.sms_address.set_visible(not self.selected_address)
-        # Alphanumeric service senders cannot accept ordinary SMS replies.
-        can_reply = bool(self.selected_address and all(c.isascii() and (c.isdigit() or c in '+ -()') for c in self.selected_address))
-        self.composer.set_visible(not self.selected_address or can_reply)
-        self.clear(self.message_bubbles)
-        messages = sorted((m for m in self.message_data if m.get('address') == self.selected_address), key=lambda m: m.get('timestamp', 0))
-        for message in messages:
-            outgoing = message.get('direction') == 'outgoing'
-            align = Gtk.Align.END if outgoing else Gtk.Align.START
-            clamp = Adw.Clamp(maximum_size=520, tightening_threshold=360, halign=align, hexpand=True)
-            bubble = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            bubble.add_css_class('message-bubble')
-            if outgoing:
-                bubble.add_css_class('message-outgoing')
-            text = label(message.get('body', ''), wrap=True, selectable=True)
-            text.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            bubble.append(text)
-            info = timestamp(message.get('timestamp'), True)
-            if message.get('type') == 5:
-                info += ' · Failed to send'
-            elif message.get('type') in (4, 6):
-                info += ' · Pending on phone'
-            time = label(info, 'dim-label', halign=Gtk.Align.END)
-            time.add_css_class('caption')
-            bubble.append(time)
-            clamp.set_child(bubble)
-            self.message_bubbles.append(clamp)
-        if not messages:
-            self.message_bubbles.append(self.empty('Start a conversation', 'Write a message below.', 'chat-symbolic'))
-        GLib.idle_add(self.scroll_messages_end)
-
-    def scroll_messages_end(self):
-        adjustment = self.message_scroll.get_vadjustment()
-        adjustment.set_value(max(adjustment.get_lower(), adjustment.get_upper() - adjustment.get_page_size()))
-        return False
-
-    def compose_message(self, *_):
-        self.selected_address = None
-        self.threads.unselect_all()
-        self.render_conversation()
-        self.message_split.set_show_content(True)
-        self.sms_address.grab_focus()
-
-    def send_message(self, *_):
-        buffer = self.sms_body.get_buffer()
-        body = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False).strip()
-        address = self.sms_address.get_text().strip()
-        if not body or not address:
-            self.toasts.add_toast(Adw.Toast(title='Enter a phone number and a message.'))
-            return
-        self.sms_button.set_sensitive(False)
-        self.send_hint.set_label('Submitting to your phone…')
-        def sent(result):
-            self.sms_button.set_sensitive(self.enabled('sms'))
-            if result is None:
-                self.send_hint.set_label('Message was not submitted. Your draft is kept.')
-                return
-            buffer.set_text('')
-            self.last_sms_id = result.get('message_id')
-            self.send_hint.set_label('Submitted to phone. Waiting for carrier reports.')
-            self.selected_address = address
-            self.load_messages(force=True, address=address)
-            self.refresh()
-        self.execute('sms', 'send', {'address': address, 'body': body}, done=sent)
 
     def load_photos(self, force=False):
         if not self.enabled('photos') or (self.photos_loaded and not force):
@@ -2454,7 +1670,37 @@ class Window(Adw.ApplicationWindow):
             widgets['hint'].set_label(sound.get('error') or sound.get('name') or 'Connect and enable Media and sound controls on your phone.')
             widgets['mute'].set_icon_name('audio-volume-muted-symbolic' if sound.get('muted') else 'audio-volume-high-symbolic')
             widgets['mute'].set_tooltip_text(('Unmute' if sound.get('muted') else 'Mute') + (' laptop' if source == 'desktop' else ' phone'))
+        self.render_phone_media_output(state)
         self.get_application().update_desktop()
+
+    def render_phone_media_output(self, state):
+        if not self.enabled('sound'): self.phone_media_output_pending = False
+        output = state.get('sound',{}).get('media_output',{})
+        routes = output.get('routes',[])
+        signature = tuple((r['id'],r.get('name'),r.get('selected')) for r in routes)
+        if signature != self.phone_media_output_signature:
+            self.phone_media_output_signature = signature
+            self.phone_media_output_options = [r['id'] for r in routes]
+            self.phone_media_output.set_model(Gtk.StringList.new([r.get('name') or 'Audio output' for r in routes] or ['No media outputs available']))
+            self.phone_media_output.set_selected(next((i for i,r in enumerate(routes) if r.get('selected')),0))
+        ready = bool(self.enabled('sound') and output.get('available') and routes and not self.phone_media_output_pending)
+        self.phone_media_output.set_sensitive(ready)
+        self.phone_media_output_apply.set_sensitive(ready)
+        self.phone_media_output.set_subtitle(output.get('error') or ('Phone speaker, wired and Bluetooth media devices' if routes else 'Update Unity on your phone and allow its Shizuku access.'))
+        self.phone_media_output.set_subtitle_lines(3)
+
+    def select_phone_media_output(self, *_):
+        index = self.phone_media_output.get_selected()
+        if not self.phone_media_output.get_sensitive() or index>=len(self.phone_media_output_options): return
+        target = (self.path,self.generation)
+        choice = self.phone_media_output_options[index]
+        self.phone_media_output_pending = True
+        self.render_phone_media_output(self.sound_state)
+        def finished(_):
+            if target != (self.path,self.generation): return
+            self.phone_media_output_pending = False
+            self.render_phone_media_output(self.sound_state)
+        self.execute('sound','media_output',{'source':'phone','output':choice},done=finished)
 
     def change_sound(self, scale, scroll, value, source):
         if not scale.get_sensitive(): return True
@@ -2596,12 +1842,133 @@ class Window(Adw.ApplicationWindow):
             button.set_sensitive(bool(self.enabled('desktop_media' if media.get('origin') == 'desktop' else 'media') and active and (allowed is None or action in allowed) and
                 (action != 'seek' or media.get('duration', 0) > 0)))
 
+    def phone_unlock_result(self, result):
+        if result:
+            self.activity_row.set_subtitle(result.get('reason') or result.get('state', 'Unlock request finished'))
+
+    def phone_keyring(self, action, value, done):
+        if not self.path:
+            return
+        device = self.path.rsplit('d_', 1)[-1]
+        attrs = ['application', 'org.unityconnect.Unity', 'purpose', 'phone-unlock', 'device', device]
+        command = ['/usr/bin/secret-tool', action]
+        if action == 'store': command.append('--label=Unity phone unlock')
+        try:
+            process = Gio.Subprocess.new(command + attrs, Gio.SubprocessFlags.STDIN_PIPE |
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+            def complete(child, result):
+                try:
+                    _, output, error = child.communicate_utf8_finish(result)
+                    code = child.get_exit_status()
+                    done(code, output or '', bool(error))
+                except GLib.Error:
+                    done(-1, '', True)
+            process.communicate_utf8_async(value + '\n' if value is not None else None, None, complete)
+        except GLib.Error:
+            done(-1, '', True)
+
+    def unlock_phone(self, done=None):
+        target = self.path, self.generation
+        if (self.unlock_pending and self.unlock_pending[0] == target) or not self.enabled('unlock'):
+            if done: done(None)
+            return
+        pending = (target, object())
+        self.unlock_pending = pending
+        def finished(result):
+            if self.unlock_pending is pending: self.unlock_pending = False
+            if target != (self.path, self.generation):
+                if done: done(None)
+                return
+            self.phone_unlock_result(result)
+            if done: done(result)
+        def loaded(code, text, error):
+            if target != (self.path, self.generation): finished(None); return
+            if code not in (0, 1) or error:
+                self.error('Could not read your desktop keyring. Unlock your login keyring and try again.')
+                finished(None)
+                return
+            credential = text.removesuffix('\n')
+            data = {'credential': credential} if code == 0 and credential else {}
+            self.execute('unlock', 'unlock', data, done=finished, quiet=done is not None)
+        self.phone_keyring('lookup', None, loaded)
+
+    def setup_phone_unlock(self):
+        if not self.path: return
+        target = self.path, self.generation
+        dialog = Adw.AlertDialog(heading='Automatic phone unlock',
+            body='Save this phone’s PIN or password in your desktop keyring. This computer can then unlock the phone while your keyring is available. Patterns are not supported.')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        first = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text='PIN or password', hexpand=True)
+        second = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text='Confirm PIN or password', hexpand=True)
+        first.set_max_width_chars(32); second.set_max_width_chars(32)
+        box.append(first); box.append(second); dialog.set_extra_child(box)
+        dialog.add_response('cancel', 'Cancel'); dialog.add_response('forget', 'Forget Saved Credential'); dialog.add_response('save', 'Save')
+        dialog.set_response_appearance('save', Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response('cancel'); dialog.set_close_response('cancel')
+        def changed(*_):
+            text = first.get_text()
+            dialog.set_response_enabled('save', bool(1 <= len(text) <= 128 and text == second.get_text() and all(32 <= ord(c) <= 126 for c in text)))
+        first.connect('changed', changed); second.connect('changed', changed); changed()
+        def response(_, selected):
+            if target != (self.path, self.generation): first.set_text(''); second.set_text(''); return
+            value = first.get_text() if selected == 'save' else None
+            first.set_text(''); second.set_text('')
+            if selected not in ('save', 'forget'): return
+            def saved(code, _text, error):
+                if target != (self.path, self.generation): return
+                if code == 0 or selected == 'forget' and code == 1:
+                    self.toasts.add_toast(Adw.Toast(title='Unlock credential saved in your keyring' if selected == 'save' else 'Saved unlock credential removed'))
+                else:
+                    self.error('Could not update your desktop keyring. Unlock it and try again.')
+            self.phone_keyring('store' if selected == 'save' else 'clear', value, saved)
+        dialog.connect('response', response); dialog.present(self)
+
+    def render_scrcpy(self, state):
+        self.scrcpy_state = state
+        if self.mirror_pending and self.mirror_pending[0] != (self.path, self.generation): self.mirror_pending = False
+        active = state.get('state') in ('starting', 'streaming')
+        self.scrcpy_start.set_sensitive(self.enabled('scrcpy') and not active and not self.mirror_pending)
+        self.scrcpy_stop.set_sensitive(self.enabled('scrcpy') and active)
+        self.scrcpy_control.set_sensitive(not active and not self.mirror_pending)
+        self.scrcpy_status.set_title('Unlocking phone…' if self.mirror_pending else 'Starting scrcpy…' if state.get('state') == 'starting' else
+                                     'Phone screen open in scrcpy' if active else 'scrcpy stopped')
+        self.scrcpy_status.set_subtitle('Unlocking with your saved credential before starting scrcpy.' if self.mirror_pending else state.get('error') or ('Close the scrcpy window or press Stop to end sharing.' if active else
+            'Enable Phone screen and control (scrcpy) and allow Unity in Shizuku on Android.'))
+        self.get_application().update_desktop()
+
     def start_screen(self, source):
         if source == 'phone':
-            self.open_screen_viewer()
+            if self.mirror_pending or self.scrcpy_state.get('state') in ('starting', 'streaming') or not self.enabled('scrcpy'):
+                return
+            target = self.path, self.generation
+            control = self.scrcpy_control.get_active()
+            pending = ((self.path, self.generation), object())
+            self.mirror_pending = pending
+            self.render_scrcpy(self.scrcpy_state)
+            def begin(result):
+                if self.mirror_pending is not pending: return
+                self.mirror_pending = False
+                self.render_scrcpy(self.scrcpy_state)
+                if target != (self.path, self.generation) or not self.enabled('scrcpy'): return
+                if result and result.get('state') == 'credential_required':
+                    self.toasts.add_toast(Adw.Toast(title='Phone still locked. You can unlock it in the scrcpy window.'))
+                self.execute('scrcpy', 'start', {'control': control})
+            if self.enabled('unlock'): self.unlock_phone(done=begin)
+            else: begin(None)
+            return
         options = {'source': source}
         if source == 'desktop': options.update(control=self.screen_control_switch.get_active(), blank_display=self.screen_blank_switch.get_active(), extend_display=self.screen_extend_switch.get_active())
         self.execute('screen', 'start', options)
+
+    def start_legacy_phone_screen(self):
+        self.open_screen_viewer()
+        self.execute('screen', 'start', {'source': 'phone'})
+
+    def stop_screen_sharing(self):
+        if self.scrcpy_state.get('state') in ('starting', 'streaming'):
+            self.execute('scrcpy', 'stop')
+        if self.screen_state.get('state') in ('starting', 'streaming'):
+            self.execute('screen', 'stop')
 
     def toggle_laptop_display(self, *_):
         session = self.screen_state.get('session_id')
@@ -3194,19 +2561,32 @@ class StatusIndicator:
             self.bus.unregister_object(registration)
 
 
+def launch_messages(device):
+    """Keep old notification links working by opening the standalone client."""
+    helper = Path(__file__).resolve().parents[2]/'libexec/unity/unityctl'
+    if not helper.is_file(): helper = Path(GLib.find_program_in_path('unityctl') or '/nonexistent')
+    try:
+        Gio.Subprocess.new([str(helper), 'launch-messages', '--device='+device], Gio.SubprocessFlags.NONE)
+        return 0
+    except GLib.Error as error:
+        print('Could not open Unity Messages: '+error.message, file=sys.stderr)
+        return 1
+
+
 class App(Adw.Application):
-    PAGE_TITLES = {'overview': 'Overview', 'notifications': 'Notifications', 'messages': 'Messages',
-        'calls': 'Calls', 'files': 'Files', 'photos': 'Photos', 'connectivity': 'Connectivity',
+    # SMS conversations belong to the standalone Unity Messages app.
+    PAGE_TITLES = {'overview': 'Overview', 'notifications': 'Notifications',
+        'files': 'Files', 'photos': 'Photos', 'connectivity': 'Connectivity',
         'media': 'Media', 'remote': 'Remote Control', 'firefox': 'Firefox', 'settings': 'Settings'}
     MENU_TITLES = {'file': 'File', 'phone': 'Phone', 'media': 'Media', 'screen': 'Screen',
                    'view': 'View', 'settings': 'Settings', 'help': 'Help'}
     DEFAULT_PREFERENCES = {'keep_running': True, 'show_status': True, 'appearance': 'system', 'audio_transport': 'auto'}
-    FEATURE_TITLES = {'sms': 'Text Messages', 'urls': 'Link Sharing', 'find': 'Find Phone', 'files': 'File Transfers',
+    FEATURE_TITLES = {'sms': 'Unity Messages Bridge', 'urls': 'Link Sharing', 'find': 'Find Phone', 'files': 'File Transfers',
         'browsing': 'Browse Phone Files', 'photos': 'Photos and Videos', 'audio': 'Audio Streaming',
         'media': 'Phone Playback Controls', 'desktop_media': 'Laptop Playback Controls', 'sound': 'Device Volume',
-        'screen': 'Screen Sharing', 'remote_input': 'Remote Input', 'lock': 'Lock Phone', 'ringer': 'Phone Ringer and DND',
+        'scrcpy': 'Phone Screen (scrcpy)', 'unlock': 'Wake and Unlock Phone', 'screen': 'Screen Sharing', 'remote_input': 'Remote Input', 'lock': 'Lock Phone', 'ringer': 'Phone Ringer and DND',
         'clipboard': 'Automatic Clipboard Sync', 'notifications': 'Phone Notifications',
-        'notification_actions': 'Notification Actions', 'call_notifications': 'Call Notifications', 'call_control': 'Call Controls',
+        'notification_actions': 'Notification Actions', 'call_notifications': 'Unity Phone Status Bridge', 'call_control': 'Unity Phone Bridge',
         'samsung_routines': 'Samsung Routines', 'phone_connectivity': 'Phone Connections', 'hotspot': 'Internet Sharing',
         'media_artwork': 'Media Artwork'}
 
@@ -3218,8 +2598,7 @@ class App(Adw.Application):
         self.menu_signatures = {}
         self.feature_actions = {}
         self.feature_pending = set()
-        self.add_main_option('call-popup', 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING, 'Show call controls for a phone', 'DEVICE')
-        self.add_main_option('open-messages', 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING, 'Open messages for a phone', 'DEVICE')
+        self.add_main_option('open-messages', 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING, 'Open Unity Messages for a phone', 'DEVICE')
         self.add_main_option('open-notifications', 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING, 'Open notifications for a phone', 'DEVICE')
 
     def do_startup(self):
@@ -3230,7 +2609,7 @@ class App(Adw.Application):
                 ('show', self.activate, '<primary>o'),
                 ('send-files', self.send_files, '<primary>u'),
                 ('find-phone', lambda: self.main_window().toggle_find_phone(), '<primary>f'),
-                ('stop-screen', lambda: self.main_window().execute('screen', 'stop'), None),
+                ('stop-screen', lambda: self.main_window().stop_screen_sharing(), None),
                 ('refresh', lambda: self.main_window().changed(ROOT), '<primary>r'),
                 ('discover', self.discover, None),
                 ('about', self.show_about, None)]:
@@ -3359,10 +2738,11 @@ class App(Adw.Application):
     def add_quick_actions(self):
         handlers = {
             'share-link': (lambda w, _: self.share_link(), None, None),
-            'new-message': (lambda w, _: (self.show_page('messages'), w.compose_message()), None, None),
             'browse-files': (lambda w, _: (self.show_page('files'), w.execute('browsing', 'list', {'id': ''}, done=w.show_browser)), None, None),
             'open-received-file': (lambda w, _: w.open_received_file(), None, None),
             'lock-phone': (lambda w, _: w.execute('lock', 'lock'), None, None),
+            'unlock-phone': (lambda w, _: w.unlock_phone(), None, None),
+            'mirror-phone': (lambda w, _: w.start_screen('phone'), None, None),
             'hotspot-on': (lambda w, _: w.request_phone_hotspot(True), None, None),
             'hotspot-off': (lambda w, _: w.request_phone_hotspot(False), None, None),
             'disconnect-bluetooth': (self.disconnect_bluetooth, 's', None),
@@ -3392,7 +2772,6 @@ class App(Adw.Application):
             value = self.preferences[key]
             self.add_action_handler(action, lambda value, key=key: self.set_preference(key, value),
                                     's' if type(value) is str else None, value)
-        self.set_accels_for_action('app.new-message', ['<primary>n'])
         self.set_accels_for_action('app.share-link', ['<primary>l'])
 
     def action_availability(self, win):
@@ -3400,9 +2779,10 @@ class App(Adw.Application):
             return {name: False for name in self.quick_handlers}
         active_screen = win.screen_state.get('state') in ('starting', 'streaming')
         active_audio = win.audio_state.get('state') in ('starting', 'streaming')
-        available = {'share-link': win.enabled('urls'), 'new-message': win.enabled('sms'),
+        available = {'share-link': win.enabled('urls'),
             'browse-files': win.enabled('browsing'), 'open-received-file': bool(win.authorized and win.received_path),
-            'lock-phone': win.enabled('lock'), 'hotspot-on': win.enabled('samsung_routines') and not win.hotspot_command_pending,
+            'lock-phone': win.enabled('lock'), 'unlock-phone': win.enabled('unlock'),
+            'mirror-phone': win.enabled('scrcpy') and not win.mirror_pending and win.scrcpy_state.get('state') not in ('starting', 'streaming'), 'hotspot-on': win.enabled('samsung_routines') and not win.hotspot_command_pending,
             'hotspot-off': win.enabled('samsung_routines') and not win.hotspot_command_pending,
             'disconnect-bluetooth': win.enabled('samsung_routines') and bool(win.phone_device_rows),
             'refresh-connections': win.enabled('phone_connectivity'), 'ringer-mode': win.enabled('ringer'),
@@ -3519,7 +2899,8 @@ class App(Adw.Application):
         availability = self.action_availability(win)
         availability.update({
             'find-phone': valid and win.enabled('find'),
-            'stop-screen': valid and win.enabled('screen') and win.screen_state.get('state') in ('starting', 'streaming'),
+            'stop-screen': valid and ((win.enabled('screen') and win.screen_state.get('state') in ('starting', 'streaming'))
+                or (win.enabled('scrcpy') and win.scrcpy_state.get('state') in ('starting', 'streaming'))),
             'refresh': valid and win.authorized, 'discover': valid and win.authorized,
             'device': valid and bool(win.devices),
             'audio-transport': valid and win.audio_transport.get_sensitive()})
@@ -3546,6 +2927,7 @@ class App(Adw.Application):
             sound = win.sound_state.get('sound' if source == 'phone' else 'desktop_sound', {}) if valid else {}
             self.lookup_action(prefix + '-muted').set_state(GLib.Variant('b', bool(sound.get('muted'))))
         for feature, cap in (win.capabilities.items() if valid else []):
+            if feature in ('call_control', 'call_notifications'): continue
             if feature not in self.feature_actions and cap.get('status') in ('available', 'disabled', 'user_action_required'):
                 # Feature IDs are protocol identifiers. Encode them to keep
                 # GAction names valid and distinct, including underscores.
@@ -3612,12 +2994,12 @@ class App(Adw.Application):
         def separator(key): return self.menu_separator(path + ':' + key)
         find = 'Stop Ringing' if win and win.find_state.get('state') == 'ringing' else 'Find Phone'
         view = [item(title, 'page-' + page) for page, title in self.PAGE_TITLES.items()]
-        sharing = [item('Send Files…', 'send-files'), item('Send a Link…', 'share-link'), item('New Message…', 'new-message'),
+        sharing = [item('Send Files…', 'send-files'), item('Send a Link…', 'share-link'),
             item('Browse Phone Files', 'browse-files'), item('Open Last Received File', 'open-received-file'),
-            item('Photos and Videos', 'page-photos'), item('Notifications', 'page-notifications'), item('Calls', 'page-calls')]
+            item('Photos and Videos', 'page-photos'), item('Notifications', 'page-notifications')]
         files = [item('Open Unity', 'show'), *sharing, separator('file-end'),
                  item('Pair a Phone…', 'discover'), item('Refresh', 'refresh'), item('Quit Unity', 'quit')]
-        phones = [item(find, 'find-phone'), item('Lock Phone', 'lock-phone'), separator('phone-controls')]
+        phones = [item(find, 'find-phone'), item('Lock Phone', 'lock-phone'), item('Unlock Phone', 'unlock-phone'), separator('phone-controls')]
         ringer = [item(title, 'ringer-mode', mode) for mode, title in [('normal', 'Ring'), ('vibrate', 'Vibrate'),
                   ('silent', 'Silent'), ('dnd', 'Do Not Disturb'), ('off', 'Turn Off Do Not Disturb')]]
         phones.append(item('Phone Sound', children=ringer))
@@ -3657,15 +3039,15 @@ class App(Adw.Application):
         media.append(item('Audio Streaming', children=[item('Play Laptop Audio on Phone', 'audio-start', 'desktop'),
             item('Play Phone Audio on Laptop', 'audio-start', 'phone'), item('Stop Audio Streaming', 'audio-stop'),
             separator('audio-connection'), item('Audio Connection', children=transport)]))
-        screen = [item(title, 'screen-start', mode) for title, mode in [
-            ('View Phone Screen', 'phone'), ('Share Computer Screen (View Only)', 'view'),
+        screen = [item('View and Control Phone (scrcpy)', 'mirror-phone')] + [item(title, 'screen-start', mode) for title, mode in [
+            ('Share Computer Screen (View Only)', 'view'),
             ('Share and Control Computer', 'control'), ('Use Phone as Extra Display', 'extend'), ('Use Phone as Main Display', 'primary')]]
         screen.extend([item('Stop Screen Sharing', 'stop-screen'),
             item('Turn Laptop Display ' + ('Off' if not win or win.screen_state.get('display_on', True) else 'On'), 'laptop-display'),
             separator('screen-settings'), item('Screen and Input Settings', 'page-remote')])
         features = []
         for feature, cap in sorted(win.capabilities.items() if win else [], key=lambda pair: self.FEATURE_TITLES.get(pair[0], pair[0])):
-            if cap.get('status') in ('available', 'disabled', 'user_action_required'):
+            if feature in self.feature_actions and cap.get('status') in ('available', 'disabled', 'user_action_required'):
                 features.append(item(self.FEATURE_TITLES.get(feature, feature.replace('_', ' ').title()), self.feature_actions[feature]))
         settings = [item('Open Settings', 'page-settings')]
         if features: settings.append(item('Phone Features', children=features))
@@ -3711,7 +3093,12 @@ class App(Adw.Application):
         Adw.Application.do_shutdown(self)
 
     def do_command_line(self, command_line):
-        for option_name, page in [('open-messages', 'messages'), ('open-notifications', 'notifications')]:
+        target = command_line.get_options_dict().lookup_value('open-messages', None)
+        if target is not None:
+            device = target.unpack()
+            if len(device) != 32 or any(c not in '0123456789abcdef' for c in device): return 1
+            return launch_messages(device)
+        for option_name, page in [('open-notifications', 'notifications')]:
             target = command_line.get_options_dict().lookup_value(option_name, None)
             if target is None: continue
             device = target.unpack()
@@ -3723,27 +3110,7 @@ class App(Adw.Application):
             win.open_page = ('/org/unityconnect/devices/d_' + device, page)
             win.present(); win.changed(ROOT)
             return 0
-        option = command_line.get_options_dict().lookup_value('call-popup', None)
-        if option is None:
-            self.activate()
-            return 0
-        device = option.unpack()
-        if len(device) != 32 or any(c not in '0123456789abcdef' for c in device):
-            return 1
-        win = next((w for w in self.get_windows() if isinstance(w, Window)), None)
-        if not win:
-            win = Window(self)
-            win.popup_only = True
-            # A call can end while the verified launcher is starting.
-            GLib.timeout_add_seconds(15, lambda: (win.destroy() if win.popup_only and not win.popup_has_calls else None, False)[1])
-        win.popup_device = device
-        win.call_popup_dismissed.clear()
-        if win.path == '/org/unityconnect/devices/d_' + device:
-            win.show_call_popup(force=True)
-        else:
-            win.popup_has_calls = False
-            win.render({})
-        win.changed(ROOT)
+        self.activate()
         return 0
 
     def add_file_drop_target(self, app, window):

@@ -37,6 +37,7 @@ async fn main() -> Result<()> {
     tokio::select! {result=engine.clone().serve(&a.bind)=>result?,_=tokio::signal::ctrl_c()=>{},_=terminate()=>{}}
     engine.shutdown_calls().await;
     engine.shutdown_screens().await;
+    engine.shutdown_scrcpy().await;
     engine.shutdown_audio().await;
     Ok(())
 }

@@ -14,13 +14,26 @@ struct Args {
 enum Command {
     /// Open the installed GTK client and grant access only to its verified child process.
     LaunchGtk {
-        /// Open only the live-call popup for this paired device.
         #[arg(long, conflicts_with_all = ["open_messages", "open_notifications"])]
-        call_popup: Option<String>,
+        unity_phone: Option<String>,
         #[arg(long, conflicts_with = "open_notifications")]
         open_messages: Option<String>,
         #[arg(long)]
         open_notifications: Option<String>,
+    },
+    /// Open Unity Messages, the independent libadwaita SMS client.
+    LaunchMessages {
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        recipient: Option<String>,
+    },
+    /// Open Unity Phone, the independent libadwaita phone mirror.
+    LaunchPhone {
+        #[arg(long, conflicts_with = "background")]
+        device: Option<String>,
+        #[arg(long)]
+        background: bool,
     },
     List,
     Status {
@@ -69,6 +82,27 @@ enum Command {
         action: String,
         #[arg(default_value_t = 0)]
         position: u64,
+    },
+    /// Mirror and control the phone using scrcpy over Unity, without ADB setup.
+    Mirror {
+        device: String,
+        #[arg(long)]
+        view_only: bool,
+    },
+    /// Wake the phone and request keyguard dismissal; a secure lock may require credentials.
+    Unlock {
+        device: String,
+        /// Attempt trusted/non-secure dismissal without looking up a saved credential.
+        #[arg(long)]
+        without_credential: bool,
+    },
+    /// Save this phone's PIN/password locally in the desktop keyring (private terminal prompt).
+    UnlockSetup {
+        device: String,
+    },
+    /// Remove this phone's saved unlock credential from the desktop keyring.
+    UnlockForget {
+        device: String,
     },
     Run {
         device: String,
@@ -137,13 +171,13 @@ async fn main() -> Result<()> {
             }
         },
         Command::LaunchGtk {
-            call_popup,
+            unity_phone,
             open_messages,
             open_notifications,
         } => {
-            let target = call_popup
+            let target = unity_phone
                 .as_ref()
-                .map(|device| ("call-popup", device))
+                .map(|device| ("unity-phone", device))
                 .or_else(|| {
                     open_messages
                         .as_ref()
@@ -167,6 +201,41 @@ async fn main() -> Result<()> {
                 &bus,
                 &manager,
                 target.map(|(option, device)| (option, device.as_str())),
+                None,
+            )
+            .await?
+        }
+        Command::LaunchMessages { device, recipient } => {
+            if let Some(device) = &device {
+                anyhow::ensure!(device.len() == 32 && device.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "invalid device ID");
+            }
+            if let Some(number) = &recipient {
+                anyhow::ensure!(number.len() <= 64 && number.bytes().all(|c| c.is_ascii_digit() || b"+ ().-".contains(&c)), "invalid SMS recipient");
+            }
+            gtk_launcher::launch(&bus, &manager, Some(("unity-messages", device.as_deref().unwrap_or(""))), recipient.as_deref()).await?
+        }
+        Command::LaunchPhone { device, background } => {
+            if let Some(device) = &device {
+                anyhow::ensure!(
+                    device.len() == 32
+                        && device
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                    "invalid device ID"
+                );
+            }
+            gtk_launcher::launch(
+                &bus,
+                &manager,
+                Some((
+                    if background {
+                        "phone-background"
+                    } else {
+                        "unity-phone"
+                    },
+                    device.as_deref().unwrap_or(""),
+                )),
+                None,
             )
             .await?
         }
@@ -263,6 +332,75 @@ async fn main() -> Result<()> {
                 &serde_json::json!({"position":position}).to_string(),
             )
             .await?
+        }
+        Command::Mirror { device, view_only } => {
+            let p = device_proxy(&bus, &device).await?;
+            execute(
+                &bus,
+                &p,
+                "scrcpy",
+                "start",
+                &serde_json::json!({"control":!view_only}).to_string(),
+            )
+            .await?
+        }
+        command @ (Command::UnlockSetup { .. } | Command::UnlockForget { .. }) => {
+            let (device, forget) = match command {
+                Command::UnlockSetup { device } => (device, false),
+                Command::UnlockForget { device } => (device, true),
+                _ => unreachable!(),
+            };
+            device_proxy(&bus, &device).await?;
+            let installed = std::env::current_exe()?.with_file_name("phone-unlock.py");
+            let helper = if installed.is_file() {
+                installed
+            } else if cfg!(debug_assertions) {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../unity-screen/phone-unlock.py")
+            } else {
+                anyhow::bail!("Install the Unity phone-unlock helper")
+            };
+            let mut command = tokio::process::Command::new("/usr/bin/python3");
+            command.arg(helper).arg(&device);
+            if forget {
+                command.arg("--forget");
+            }
+            if !command.status().await?.success() {
+                anyhow::bail!("Local credential setup did not complete")
+            }
+        }
+        Command::Unlock {
+            device,
+            without_credential,
+        } => {
+            let p = device_proxy(&bus, &device).await?;
+            let mut data = serde_json::json!({});
+            if !without_credential && std::path::Path::new("/usr/bin/secret-tool").is_file() {
+                let output = tokio::process::Command::new("/usr/bin/secret-tool")
+                    .args([
+                        "lookup",
+                        "application",
+                        "org.unityconnect.Unity",
+                        "purpose",
+                        "phone-unlock",
+                        "device",
+                        &device,
+                    ])
+                    .output()
+                    .await?;
+                if output.status.success() {
+                    let text = String::from_utf8(output.stdout)?;
+                    let credential = text.strip_suffix('\n').unwrap_or(&text);
+                    if !credential.is_empty() {
+                        data["credential"] = serde_json::json!(credential);
+                    }
+                } else if !output.stderr.is_empty() {
+                    anyhow::bail!(
+                        "Could not read the desktop keyring; unlock it or use --without-credential"
+                    )
+                }
+            }
+            execute(&bus, &p, "unlock", "unlock", &data.to_string()).await?
         }
         Command::Run {
             device,

@@ -1,6 +1,6 @@
 # Firefox companion
 
-Unity Linux includes the receiving server for the [Session Continuity Firefox extension](../../Unity_Continuity_Companion/firefox-session-continuity/README.md). No paired phone is needed.
+Unity Linux includes the receiving server for the [Session Continuity Firefox extension](https://github.com/MukhilDharan5/Unity_Continuity_Companion/blob/main/firefox-session-continuity/README.md). No paired phone is needed.
 
 1. Build and install the updated daemon and GTK app with the normal [installation commands](../README.md#build-and-install-on-fedora), then restart `unityd.service` and reopen Unity.
 2. Load/install the updated Firefox extension and accept its native messaging permission.
@@ -12,7 +12,7 @@ The installer registers `org.unityconnect.firefox` in the standard Firefox nativ
 
 Both switches are required. If disconnected, check `systemctl --user status unityd`, the native host path in `~/.mozilla/native-messaging-hosts/org.unityconnect.firefox.json`, and the extension's connection status. Reconnect is attempted automatically every 30 seconds. Reinstalling only GTK does not install the host; install the daemon component or all components. A custom `--state-dir` requires `UNITY_FIREFOX_STATE_DIR` in the Firefox environment.
 
-The connection uses a same-user, mode-0600 Unix socket in Unity's private state directory. It does not open a browser integration network port. Only page summaries leave Firefox; full checkpoints and form values stay in the browser. Summaries are held in daemon memory and cleared on disconnect or disable. Only the enable flag persists. [Protocol, exact data fields and installation paths](../../Unity_Continuity_Companion/firefox-session-continuity/docs/NATIVE-BOUNDARY.md) are documented with the extension.
+The connection uses a same-user, mode-0600 Unix socket in Unity's private state directory. It does not open a browser integration network port. Only page summaries leave Firefox; full checkpoints and form values stay in the browser. Summaries are held in daemon memory and cleared on disconnect or disable. Only the enable flag persists. [Protocol, exact data fields and installation paths](https://github.com/MukhilDharan5/Unity_Continuity_Companion/blob/main/firefox-session-continuity/docs/NATIVE-BOUNDARY.md) are documented with the extension.
 
 Headless equivalents:
 

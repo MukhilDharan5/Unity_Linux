@@ -41,6 +41,9 @@ class Launcher(unittest.TestCase):
         script = self.prefix / 'share/unity/unity.py'
         shutil.copyfile(ROOT / 'tests/fixtures/access_client.py', script)
         script.chmod(0o644)
+        phone_script = self.prefix / 'share/unity-phone/unity_phone.py'
+        shutil.copyfile(ROOT / 'tests/fixtures/access_client.py', phone_script)
+        phone_script.chmod(0o644)
         self.bus = Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],
             Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
         self.log = open(self.dir / 'processes.log', 'a')
@@ -128,8 +131,8 @@ class Launcher(unittest.TestCase):
         os.kill(first['pid'], signal.SIGTERM)
         self.assertEqual(self.launcher.wait(timeout=5), 0)
         self.assertIsNone(self.daemon.poll())
-        second = self.launch('--call-popup', 'ab' * 16)
-        self.assertEqual(second['arguments'], ['--call-popup=' + 'ab' * 16])
+        second = self.launch('--unity-phone', 'ab' * 16)
+        self.assertEqual(second['arguments'], ['--device=' + 'ab' * 16])
         self.assertNotEqual(first['bus_name'], second['bus_name'])
         self.assertNotEqual(first['pid'], second['pid'])
         wait_for(lambda: all(c['bus_name'] != first['bus_name'] for c in json.loads(self.cli('clients').stdout)))
@@ -141,7 +144,7 @@ class Launcher(unittest.TestCase):
             opened=self.launch(option,'ab'*16)
             self.assertEqual(opened['arguments'],[option+'='+'ab'*16])
             os.kill(opened['pid'],signal.SIGTERM);self.assertEqual(self.launcher.wait(timeout=5),0)
-        invalid = subprocess.run([self.prefix / 'bin/unityctl', 'launch-gtk', '--call-popup', '../other'], capture_output=True, text=True)
+        invalid = subprocess.run([self.prefix / 'bin/unityctl', 'launch-gtk', '--unity-phone', '../other'], capture_output=True, text=True)
         self.assertNotEqual(invalid.returncode, 0)
 
     def test_notification_click_forwards_gnome_activation_to_the_verified_client(self):
@@ -179,14 +182,15 @@ class Launcher(unittest.TestCase):
             secret = peer.read()['secret']; peer.close()
             peer = h.Peer(self.port, info['fingerprint'], secret)
             call = {'id': 'ab' * 16, 'state': 'ringing', 'number': '15550123', 'name': 'Test caller', 'connect_time': 0, 'can_hold': True, 'conference': False}
-            state = {'backend': 'android_telecom', 'calls': [call], 'muted': False, 'route': 'phone', 'routes': ['phone', 'speaker']}
+            state = {'source':'unity_phone', 'backend': 'android_telecom', 'calls': [call], 'muted': False, 'route': 'phone', 'routes': ['phone', 'speaker']}
             peer.event('call_control', state)
             client = wait_for(lambda: self.status() if self.status().get('approved') else None)
-            self.assertEqual(client['arguments'], ['--call-popup=' + h.DEVICE])
+            self.assertEqual(client['arguments'], ['--device=' + h.DEVICE])
             self.assertNotEqual(client['pid'], self.daemon.pid)
             call.update(state='active', connect_time=1791900000000)
             peer.event('call_control', state)
-            wait_for(lambda: any(n['title'] == 'Call in progress' for n in notices.items))
+            time.sleep(.15)
+            self.assertFalse(any(n['title'] in ('Incoming call','Call in progress') for n in notices.items))
             self.assertEqual(self.status()['pid'], client['pid'], 'State changes must not repeatedly launch popups')
             for _ in range(3):
                 state['calls'] = []; peer.event('call_control', state)

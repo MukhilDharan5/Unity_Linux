@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep Unity's call controls visible above other windows on KDE Plasma."""
+"""Keep Unity Phone's call window visible above other windows on KDE Plasma."""
 import shutil
 import subprocess
 
@@ -13,15 +13,15 @@ def main():
     if not rules:
         count = read('count')
         rules = [str(index) for index in range(1, int(count or '0') + 1)]
-    identity = 'unity-call-controls'
-    values = {'Description':'Unity call controls', 'wmclass':'org.unityconnect.Unity', 'wmclassmatch':'1',
-        'wmclasscomplete':'false', 'title':'Unity · Call controls', 'titlematch':'1', 'above':'true', 'aboverule':'2'}
+    identity = 'unity-phone-calls'
+    values = {'Description':'Unity Phone calls', 'wmclass':'org.unityconnect.Unity.Phone', 'wmclassmatch':'1',
+        'wmclasscomplete':'false', 'title':'Unity Phone · Call', 'titlematch':'1', 'above':'true', 'aboverule':'2'}
     for key,value in values.items():
         subprocess.run(['kwriteconfig6','--file','kwinrulesrc','--group',identity,'--key',key,value],check=True)
     if identity not in rules: rules.append(identity)
     subprocess.run(['kwriteconfig6','--file','kwinrulesrc','--group','General','--key','rules',','.join(rules)],check=True)
     subprocess.run(['busctl','--user','call','org.kde.KWin','/KWin','org.kde.KWin','reconfigure'],check=True)
-    print('Unity call controls will stay above other windows.')
+    print('Unity Phone calls will stay above other windows.')
 
 
 if __name__ == '__main__': main()

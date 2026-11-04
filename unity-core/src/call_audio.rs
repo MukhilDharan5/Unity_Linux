@@ -5,6 +5,15 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 use tokio::{process::Command, time::timeout};
 
+pub struct StartRequest<'a> {
+    pub address: &'a str,
+    pub output: &'a str,
+    pub microphone: &'a str,
+    pub muted: bool,
+    pub phone_bluetooth_address: &'a str,
+    pub phone_audio_selection_version: Option<u64>,
+}
+
 async fn pactl(args: &[&str]) -> Result<String> {
     let out = timeout(
         Duration::from_secs(4),
@@ -168,6 +177,10 @@ struct Route {
     #[serde(default)]
     address: String,
     #[serde(default)]
+    phone_bluetooth_address: String,
+    #[serde(default)]
+    phone_audio_selection_version: Option<u64>,
+    #[serde(default)]
     output: String,
     #[serde(default)]
     microphone: String,
@@ -181,6 +194,12 @@ struct Route {
     capture: Option<Link>,
     #[serde(default)]
     stopping: bool,
+    #[serde(default)]
+    restoration_deferred: bool,
+    #[serde(skip)]
+    reconfigure: bool,
+    #[serde(skip)]
+    missing_cards: std::collections::HashSet<String>,
     #[serde(default)]
     status: Value,
 }
@@ -205,12 +224,24 @@ impl Route {
         self.modules.retain(|m| m != id);
         self.save(dir)
     }
-    async fn set_profile(&mut self, dir: &Path, card: &Value, desired: &str) -> Result<()> {
-        if card["active_profile"] == desired {
+    async fn set_profile(
+        &mut self,
+        dir: &Path,
+        card: &Value,
+        desired: &str,
+        explicit: bool,
+    ) -> Result<()> {
+        if card["active_profile"]
+            .as_str()
+            .is_some_and(|p| p == desired || p.starts_with(&format!("{desired}-")))
+        {
             return Ok(());
         }
         let name = card["name"].as_str().context("Missing audio card")?;
         if let Some(change) = self.profiles.iter_mut().find(|p| p.card == name) {
+            if !explicit {
+                bail!("Audio profile changed outside Unity; your selection is preserved. Choose computer audio again to reconnect");
+            }
             change.applied = desired.into();
         } else {
             self.profiles.push(ProfileChange {
@@ -256,6 +287,11 @@ impl Route {
     }
     async fn prepare_profiles(&mut self, dir: &Path) -> Result<Vec<Value>> {
         let cards = list("cards").await?;
+        for change in &self.profiles {
+            if !cards.iter().any(|c| c["name"] == change.card) {
+                self.missing_cards.insert(change.card.clone());
+            }
+        }
         let phone = cards
             .iter()
             .find(|c| bt_address(c).is_some_and(|a| a.eq_ignore_ascii_case(&self.address)))
@@ -294,7 +330,11 @@ impl Route {
             .collect::<Vec<_>>();
         self.restore_profiles(dir, &cards, &keep).await?;
         for (card, desired) in plan {
-            self.set_profile(dir, &card, &desired).await?;
+            let reconnected = card["name"]
+                .as_str()
+                .is_some_and(|n| self.missing_cards.remove(n));
+            self.set_profile(dir, &card, &desired, self.reconfigure || reconnected)
+                .await?;
         }
         Ok(cards)
     }
@@ -420,6 +460,7 @@ impl Route {
     }
     async fn sync(&mut self, dir: &Path) -> Result<Value> {
         let cards = self.prepare_profiles(dir).await?;
+        self.reconfigure = false;
         let (sources, sinks, modules, source_outputs, sink_inputs) = tokio::try_join!(
             list("sources"),
             list("sinks"),
@@ -488,6 +529,7 @@ impl Route {
     }
     fn snapshot(&self, error: &str) -> Value {
         json!({"state":if error.is_empty() {"active"} else {"waiting"}, "address":self.address,
+            "phone_bluetooth_address":self.phone_bluetooth_address,"phone_audio_selection_version":self.phone_audio_selection_version,
             "output":self.output, "microphone":self.microphone, "muted":self.muted, "error":error,
             "output_name":self.playback.as_ref().map(|l| &l.sink.name),
             "microphone_name":self.capture.as_ref().map(|l| &l.source.name)})
@@ -585,11 +627,16 @@ impl Router {
         &mut self,
         dir: &Path,
         device: &str,
-        address: &str,
-        output: &str,
-        microphone: &str,
-        muted: bool,
+        request: StartRequest<'_>,
     ) -> Result<Value> {
+        let StartRequest {
+            address,
+            output,
+            microphone,
+            muted,
+            phone_bluetooth_address,
+            phone_audio_selection_version,
+        } = request;
         if self.route.as_ref().is_some_and(|r| !r.stopping) {
             bail!("Call audio is already active; stop it first");
         }
@@ -612,6 +659,8 @@ impl Router {
             modules: vec![],
             microphone_module: String::new(),
             address: address.into(),
+            phone_bluetooth_address: phone_bluetooth_address.into(),
+            phone_audio_selection_version,
             output: output.into(),
             microphone: microphone.into(),
             muted,
@@ -619,6 +668,9 @@ impl Router {
             playback: None,
             capture: None,
             stopping: false,
+            restoration_deferred: false,
+            reconfigure: true,
+            missing_cards: std::collections::HashSet::new(),
             status: Value::Null,
         });
         self.route.as_ref().unwrap().save(dir)?;
@@ -663,6 +715,7 @@ impl Router {
             .as_mut()
             .filter(|r| r.device == device && !r.stopping)
             .context("No desktop call audio")?;
+        route.reconfigure = true;
         route.output = output.into();
         route.microphone = microphone.into();
         route.save(dir)?;
@@ -698,6 +751,9 @@ impl Router {
     pub async fn refresh(&mut self, dir: &Path) -> Option<(String, Value)> {
         let route = self.route.as_mut()?;
         if route.stopping {
+            if route.restoration_deferred {
+                return None;
+            }
             let device = route.device.clone();
             return Some((
                 device,
@@ -725,6 +781,17 @@ impl Router {
         }
         Some((route.device.clone(), status))
     }
+    /// Release loopbacks after a phone-side choice without changing Bluetooth
+    /// profiles during the call. The call-end event restores owned profiles.
+    pub async fn yield_to_phone(&mut self, dir: &Path, device: &str) -> Result<Value> {
+        if let Some(route) = self.route.as_mut().filter(|r| r.device == device) {
+            route.stopping = true;
+            route.restoration_deferred = true;
+            route.save(dir)?;
+            route.suspend(dir).await?;
+        }
+        Ok(json!({"state":"stopped","muted":false,"restoration_pending":true,"error":""}))
+    }
     pub async fn stop(&mut self, dir: &Path, device: &str) -> Result<Value> {
         let Some(route) = self
             .route
@@ -734,6 +801,7 @@ impl Router {
             return Ok(json!({"state":"stopped","muted":false,"error":""}));
         };
         route.stopping = true;
+        route.restoration_deferred = false;
         route.save(dir)?;
         route.suspend(dir).await?;
         let cards = list("cards").await?;
@@ -756,6 +824,10 @@ impl Router {
         let journal = dir.join("call-audio.json");
         if journal.exists() {
             self.route = Some(serde_json::from_slice(&std::fs::read(journal)?)?);
+            if let Some(route) = self.route.as_mut().filter(|r| r.restoration_deferred) {
+                route.suspend(dir).await?;
+                return Ok(());
+            }
             self.stop(dir, "").await?;
         }
         Ok(())

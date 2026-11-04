@@ -173,7 +173,7 @@ class MutterBus:
     """Actual GLib variant signatures, with isolated display topology instead of hardware."""
     def __init__(self):
         from gi.repository import GLib
-        self.GLib = GLib; self.serial = 1; self.calls = []; self.fail_once = False
+        self.GLib = GLib; self.serial = 1; self.calls = []; self.fail_once = False; self.power_mode = 0
         self.monitors = [
             (('eDP-1','LEN','panel','1'), [('1920x1080',1920,1080,60.,1.,[1.,1.25],{'is-current':GLib.Variant('b',True),'is-preferred':GLib.Variant('b',True)})], {'is-builtin':GLib.Variant('b',True)}),
             (('Meta-0','Meta','Unity','2'), [('1920x1080',1920,1080,60.,1.,[1.,1.25],{'is-current':GLib.Variant('b',True)})], {}),
@@ -183,6 +183,9 @@ class MutterBus:
     def call_sync(self, destination, path, interface, method, parameters, *args):
         G = self.GLib
         self.calls.append((method, parameters.unpack() if parameters else None))
+        if method == 'Get': return G.Variant('(v)', (G.Variant('i', self.power_mode),))
+        if method == 'Set':
+            self.power_mode = parameters.unpack()[-1]; return G.Variant('()', ())
         if method == 'NameHasOwner': return G.Variant('(b)',(True,))
         if method == 'GetCurrentState':
             return G.Variant('(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})',
@@ -203,8 +206,9 @@ class GnomeDisplayTests(unittest.TestCase):
         from gi.repository import Gio
         self.bus = MutterBus()
         self.mock = patch.object(Gio, 'bus_get_sync', return_value=self.bus); self.mock.start()
+        self.panel = patch.object(module.GnomeDisplayPower, 'panel_powered', return_value=False); self.panel.start()
         self.temp = tempfile.TemporaryDirectory(prefix='unity-gnome-display-test-')
-    def tearDown(self): self.mock.stop(); self.temp.cleanup()
+    def tearDown(self): self.panel.stop(); self.mock.stop(); self.temp.cleanup()
     def hardware(self): return module.GnomeDisplayPower('Meta-0')
     def active(self, name): return any(any(spec[0] == name for spec in group[5]) for group in self.bus.logical)
 
@@ -221,7 +225,7 @@ class GnomeDisplayTests(unittest.TestCase):
             guard.off(); self.assertFalse(self.active('eDP-1'))  # Repeated Off is idempotent.
             guard.restore(); self.assertEqual(self.bus.logical,original)
             self.assertFalse(guard.journal.exists())
-            self.assertTrue(all(name in ('GetCurrentState','ApplyMonitorsConfig') for name,_ in self.bus.calls))
+            self.assertTrue(all(name in ('GetCurrentState','ApplyMonitorsConfig','Get','Set') for name,_ in self.bus.calls))
         finally: guard.restore(); guard.close()
 
     def test_extended_display_is_secondary_and_cannot_power_off_the_laptop(self):
@@ -238,6 +242,66 @@ class GnomeDisplayTests(unittest.TestCase):
             self.assertTrue(replies[0]['extended_display']); self.assertTrue(self.active('eDP-1'))
             guard.restore(); self.assertEqual(self.bus.logical,original); self.assertFalse(guard.journal.exists())
         finally: guard.restore(); guard.close()
+
+    def test_frozen_scanout_requires_physical_power_off_and_restores_saved_power_mode(self):
+        hardware = self.hardware(); guard = module.DisplayGuard(self.temp.name, hardware)
+        with patch.object(hardware, 'panel_powered', side_effect=lambda: self.bus.power_mode != 3):
+            try:
+                guard.off()
+                self.assertEqual(self.bus.power_mode, 3); self.assertFalse(guard.status()['display_on'])
+                self.assertEqual(json.loads(guard.journal.read_text())['configuration']['power_save_mode'], 0)
+                # Remote/local input may wake physical scanout: the guard checks it again.
+                self.bus.power_mode = 0; hardware.healthy(); self.assertEqual(self.bus.power_mode, 3)
+                guard.restore(); self.assertEqual(self.bus.power_mode, 0)
+                self.assertTrue(self.active('eDP-1')); self.assertFalse(guard.journal.exists())
+            finally: guard.restore(); guard.close()
+
+    def test_frozen_panel_is_reported_on_and_a_failed_power_off_restores_layout(self):
+        hardware = self.hardware(); guard = module.DisplayGuard(self.temp.name, hardware)
+        with patch.object(hardware, 'panel_powered', return_value=True), patch.object(module.time, 'sleep'):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'physically power off'): guard.off()
+                self.assertTrue(guard.status()['display_on']); self.assertTrue(self.active('eDP-1'))
+                self.assertEqual(self.bus.power_mode, 0); self.assertFalse(guard.journal.exists())
+            finally: guard.restore(); guard.close()
+
+    def test_panel_power_fallback_cannot_blank_another_active_monitor(self):
+        from gi.repository import GLib
+        monitor = (('DP-1','External','Monitor','3'), [('1920x1080',1920,1080,60.,1.,[1.],
+            {'is-current': GLib.Variant('b',True)})], {})
+        self.bus.monitors.append(monitor)
+        self.bus.logical.append((3840,0,1.,0,False,[monitor[0]],{}))
+        original = list(self.bus.logical); hardware = self.hardware()
+        guard = module.DisplayGuard(self.temp.name, hardware)
+        with patch.object(hardware, 'panel_powered', return_value=True):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'other active monitors'): guard.off()
+                self.assertEqual(self.bus.logical, original); self.assertEqual(self.bus.power_mode, 0)
+                self.assertFalse(any(name == 'Set' and args[-1] == 3 for name,args in self.bus.calls))
+            finally: guard.restore(); guard.close()
+
+    def test_power_restoration_is_retried_even_if_monitor_layout_is_already_restored(self):
+        hardware = self.hardware(); guard = module.DisplayGuard(self.temp.name, hardware)
+        with patch.object(hardware, 'panel_powered', side_effect=lambda: self.bus.power_mode != 3):
+            guard.off()
+            try:
+                with patch.object(hardware, 'set_power_mode', side_effect=RuntimeError('Temporary power failure')):
+                    with self.assertRaisesRegex(RuntimeError, 'Temporary power failure'): guard.restore()
+                self.assertTrue(self.active('eDP-1')); self.assertEqual(self.bus.power_mode, 3)
+                self.assertTrue(guard.journal.exists())
+                guard.restore(); self.assertEqual(self.bus.power_mode, 0)
+                self.assertFalse(guard.journal.exists())
+            finally: guard.restore(); guard.close()
+
+    def test_driver_power_probe_detects_frozen_scanout_separately_from_logical_layout(self):
+        hardware = self.hardware(); connector = Path(self.temp.name) / 'card1-eDP-1'; connector.mkdir()
+        (connector / 'enabled').write_text('enabled\n'); (connector / 'dpms').write_text('On\n')
+        self.panel.stop()
+        with patch.object(Path, 'glob', return_value=[connector]):
+            self.assertTrue(hardware.panel_powered())
+            (connector / 'enabled').write_text('disabled\n'); (connector / 'dpms').write_text('Off\n')
+            self.assertFalse(hardware.panel_powered())
+        self.panel.start()
 
     def test_extended_display_restores_after_virtual_monitor_disappears_without_blanking_laptop(self):
         guard=module.DisplayGuard(self.temp.name,self.hardware()); guard.extend(); guard.close()

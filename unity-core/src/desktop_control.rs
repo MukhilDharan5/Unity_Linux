@@ -9,6 +9,7 @@ pub(super) fn capabilities(disabled: &[String]) -> Vec<Capability> {
     [
         "lock",
         "screen",
+        "scrcpy",
         "desktop_media",
         "sound",
         "audio",
@@ -69,7 +70,7 @@ impl Engine {
             if !unity_protocol::valid_id(&id)
                 || !matches!(
                     feature.as_str(),
-                    "lock" | "screen" | "desktop_media" | "sound" | "audio"
+                    "lock" | "screen" | "scrcpy" | "desktop_media" | "sound" | "audio"
                 )
             {
                 bail!("Unsupported desktop request")

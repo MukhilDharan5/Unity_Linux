@@ -26,7 +26,7 @@ LAN uses TLS 1.3 over TCP 17161, plus one free compatibility port in 1714–1764
 
 Credential storage must enforce POSIX ownership and 0700/0600 modes. This source workspace may be on NTFS, but installed binaries and state belong on a Linux filesystem. Do not configure `--state-dir` on a world-writable, FAT, or NTFS mount. Integration tests use isolated temporary directories.
 
-The Android toolchain, APK, and tests live in [Unity_Android](../../Unity_Android/README.md), with [separate build instructions](../../Unity_Android/docs/build.md). Linux and Android share the versioned [wire protocol](protocol.md).
+The Android toolchain, APK, and tests live in [Unity_Android](https://github.com/MukhilDharan5/Unity_Android/blob/main/README.md), with [separate build instructions](https://github.com/MukhilDharan5/Unity_Android/blob/main/docs/build.md). Linux and Android share the versioned [wire protocol](protocol.md).
 
 Audio routing additionally requires `pulseaudio-utils` (`pactl`, `parec`) and a running PipeWire-Pulse or PulseAudio user service. See [laptop audio on phone](audio-routing.md) for setup and latency tradeoffs.
 

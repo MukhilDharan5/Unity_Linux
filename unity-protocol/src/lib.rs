@@ -41,6 +41,12 @@ impl Capability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
+    ScrcpyHello {
+        version: u32,
+        device_id: String,
+        token: String,
+        channel: u8,
+    },
     AuthRequest {
         id: String,
         challenge: Value,

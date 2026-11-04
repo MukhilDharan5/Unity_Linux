@@ -9,9 +9,16 @@ On Android, enable **Features → Remote control → Remote device locking** and
 - Linux **Remote Control → Lock phone** locks the paired phone. First use **Activate phone locking** in Android’s Features page and approve the Android device-admin dialog. Unity requests only `force-lock`; it does not request wipe, password changes, or device ownership. Remove the grant in Android’s device-admin settings when desired.
 - Android **Overview → Lock computer** locks the computer’s desktop session. Unity calls the desktop ScreenSaver lock service, with GNOME and `loginctl lock-session` fallbacks. A missing or failing desktop lock service produces an error.
 
-Unlock locally on the locked device. Remote unlock is not provided.
+Linux can now request phone wake/keyguard dismissal through Shizuku using
+`unityctl unlock DEVICE_ID`. Secure locks may still require credentials. See
+[scrcpy integration and unlock behavior](scrcpy.md).
 
 ## Screen sharing
+
+For phone-to-Linux sharing without repeated capture prompts and with laptop
+keyboard/mouse/touchpad controls, use the new **Phone screen with scrcpy**
+section. See [scrcpy setup](scrcpy.md). The following describes the existing
+MediaProjection/JPEG and computer-to-phone modes.
 
 Either app can initiate either direction:
 
@@ -24,13 +31,13 @@ With normal desktop permissions, Linux asks for a monitor plus keyboard/mouse ap
 
 Linux shows the phone in a separate, resizable GTK viewer. Android fits the computer image to its viewer in portrait or landscape. The viewer follows the orientation sensor even when the phone’s system rotation is locked; use its **Rotate** button to choose landscape/portrait, or hold that button to return to automatic rotation. Rotating the computer viewer keeps the same activity and screen session, releases held pointer/keyboard input, and fits the existing image to the new bounds. Phone rotation and capture-content resizing reuse the approved virtual display and update its surface; no projection consent token is reused for another capture. In the computer viewer, tap to click, drag to move a held mouse button, and use two fingers to scroll. Taps in the black margins are ignored. The keyboard icon opens/closes your selected Android keyboard and sends its committed text, backspace, Enter and navigation keys to the laptop. This direction needs no Android accessibility or Unity keyboard grant. Existing computer-to-phone remote input remains separate.
 
-To use the phone as the computer’s display, choose **Use phone as main display** on Android, or enable the same option before starting from Linux. Unity requests a temporary **virtual monitor** from the ScreenCast/RemoteDesktop portal rather than recording a physical panel that is about to be disabled. Native desktop approval remains in place. Unsupported portals report an error and leave the laptop panel on.
+To use the phone as the computer’s display, choose **Use phone as main display** on Android, or enable the same option before starting from Linux. Unity requests a temporary **virtual monitor** rather than recording a physical panel that is about to be disabled. Desktop approval remains in place unless Unity's unattended mode is enabled on GNOME or KDE. Unsupported backends report an error and leave the laptop panel on.
 
-The virtual monitor is identified only after PipeWire has negotiated video and produced a frame. Unity then waits until the phone has decoded a frame in a visible viewer. On GNOME, it applies a temporary [Mutter DisplayConfig](https://github.com/GNOME/mutter/blob/main/data/dbus-interfaces/org.gnome.Mutter.DisplayConfig.xml) layout with the virtual monitor primary and the built-in panel omitted, which disables the physical output. On KDE, it makes the virtual output priority 1 and disables the laptop output using KScreen. This changes the OS monitor topology; it does not lower backlight brightness, cover the screen in black, or globally suspend capture. Other connected outputs are retained where the compositor can preserve their layout. Normal screen sharing without this option keeps using the selected physical screen/window; start a new share with the option enabled to hand over the primary display.
+The virtual monitor is identified only after PipeWire has negotiated video and produced a frame. Unity then waits until the phone has decoded a frame in a visible viewer. On GNOME, it applies a temporary [Mutter DisplayConfig](https://github.com/GNOME/mutter/blob/main/data/dbus-interfaces/org.gnome.Mutter.DisplayConfig.xml) layout with the virtual monitor primary and the built-in panel omitted. If the kernel still reports the panel powered on, it also applies GNOME's physical power-saving mode while the virtual monitor continues streaming. That fallback is limited to sessions without another active physical monitor; otherwise Unity reports an error and restores the layout. On KDE, it makes the virtual output priority 1 and disables the laptop output using KScreen. No backlight brightness is changed. Other connected outputs are retained where the compositor can preserve their layout. Normal screen sharing without this option keeps using the selected physical screen/window; start a new share with the option enabled to hand over the primary display.
 
 The display icon on the phone and **Laptop display → Turn on/off** on Linux restore or reapply the handoff during the session. The phone reports **Phone is main display** only after the compositor accepts the handoff. Sharing inhibits idle/suspend. The new virtual source requests the laptop’s native pixel dimensions, while the network JPEG remains within the existing 1280-pixel/921,600-pixel limits.
 
-A separate watchdog restores the previous display layout on capture/daemon exit, pipe closure, or five seconds without delivered-frame heartbeats. Its private version-3 journal records the original output layout, primary monitor, modes and scales; GNOME color/underscan settings and KDE output priorities are retained. Recovery works even if the portal’s temporary monitor has already disappeared. Failed restoration retains the journal for retry. Existing brightness/DPMS journals are supported for recovery only; new sessions never use those methods to blank the display. Stopping sharing, closing the viewer, losing its owning connection, disabling screen sharing, or unpairing ends control and restores the laptop output.
+A separate watchdog restores the previous display layout on capture/daemon exit, pipe closure, or five seconds without delivered-frame heartbeats. Its private version-3 journal records the original output layout, primary monitor, modes and scales; GNOME power mode/color/underscan settings and KDE output priorities are retained. Recovery works even if the temporary monitor has already disappeared. Failed restoration retains the journal for retry, including a power-restore failure after the layout is already restored. Old brightness journals remain supported for recovery. Stopping sharing, closing the viewer, losing its owning connection, disabling screen sharing, or unpairing ends control and restores the laptop output.
 
 Use **Stop screen sharing** on either app, close the receiving viewer, or stop capture through the OS indicator. Capture and the stream also stop on disconnect, permission/feature revocation, replacement connections, unpairing, daemon shutdown, and stalled network writes or capture process failure. Permission denial and missing capture components are reported instead of an empty successful stream.
 
@@ -40,13 +47,13 @@ With companion **0.1.24+** and the matching Linux update, select **Use phone as 
 
 The phone becomes a separate OS monitor to the **right** of the existing desktop. The laptop display stays on, and the current primary monitor remains primary. Move the laptop cursor across the right edge or drag a window onto the phone. The desktop’s ordinary Display settings can arrange the monitors during the session. The phone viewer retains landscape/portrait rotation and touch/keyboard controls when approved.
 
-From Linux, **Control computer from phone** can be turned off while extending: the laptop’s own mouse and keyboard still work across both monitors, and the phone remains a view-only display. Native portal approval is still required. A portal without virtual-monitor support reports an error instead of mirroring the laptop screen.
+From Linux, **Control computer from phone** can be turned off while extending: the laptop’s own mouse and keyboard still work across both monitors, and the phone remains a view-only display. Desktop approval applies unless unattended mode is enabled. A backend without virtual-monitor support reports an error instead of mirroring the laptop screen.
 
 The physical-panel toggle is disabled during extended mode. Stopping, disconnecting, or closing the viewer removes the temporary monitor and restores the saved layout. The independent guard journals extended layouts as well as primary handoffs, so restoration also runs when the laptop panel has remained on. Extended mode uses the same authenticated Wi-Fi/Bluetooth screen connection and JPEG bounds as the other screen modes.
 
 Companion 0.1.24 validation includes 92 Android tests, 21 display-guard tests, eight portal/GStreamer tests, actual D-Bus/TLS extended-mode propagation and panel-off rejection, and GTK option/exclusivity checks. A native GNOME probe used the production guard to create an active 1920×1080 secondary monitor at `(1920, 0)`, verified that the laptop remained active and primary, received a frame, restored the layout and removed the temporary monitor. Physical-phone image quality, touch behavior and latency still need device validation.
 
-## Starting entirely from the phone on KDE
+## Starting entirely from the phone on GNOME or KDE
 
 Install the updated daemon, then explicitly enable Unity’s unattended permission once:
 
@@ -54,7 +61,7 @@ Install the updated daemon, then explicitly enable Unity’s unattended permissi
 python3 ~/.local/libexec/unity/setup-screen-sharing.py
 ```
 
-This uses KDE’s [documented unattended remote-desktop permission](https://github.com/KDE/krdp#cli), scoped to `org.unityconnect.Unity.Screen`. The helper registers this dedicated installed application ID before making portal calls; no permission is granted to generic host applications. The paired phone and both screen-sharing feature policies are still required. A logged-in KDE Wayland session must already be running.
+On KDE this uses the [documented unattended remote-desktop permission](https://github.com/KDE/krdp#cli), scoped to `org.unityconnect.Unity.Screen`. On GNOME it enables Unity's dedicated permission-store grant for native Mutter capture; see [GNOME setup and validation](gnome.md#screen-sharing). No permission is granted to generic host applications. The paired phone and both screen-sharing feature policies are still required. A logged-in GNOME or KDE Wayland session must already be running.
 
 After setup, **View and control computer screen** or **Use phone with laptop display off** starts directly from the phone without a laptop chooser. Existing companion 0.1.13 works with this desktop update. Disable the unattended grant with:
 
@@ -62,7 +69,7 @@ After setup, **View and control computer screen** or **Use phone with laptop dis
 python3 ~/.local/libexec/unity/setup-screen-sharing.py --disable
 ```
 
-Other desktop environments retain their native approval flow.
+Other desktop environments retain their native approval flow. Revoking the grant affects future sessions; stop an existing share separately.
 
 ## Transport and dependencies
 

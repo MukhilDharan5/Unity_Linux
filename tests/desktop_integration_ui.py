@@ -213,8 +213,6 @@ def expanded_checks(destination, app_path, indicator, click):
         wire_action('screen-start', mode)
         assert win.client.commands[-1][1:] == ('screen', 'start',
             {'source': 'desktop', 'control': control, 'blank_display': primary, 'extend_display': extend})
-    choose('Share', 'New Message…')
-    assert win.stack.get_visible_child_name() == 'messages' and win.message_split.get_show_content()
     choose('Share', 'Send a Link…')
     dialog = win.get_visible_dialog(); assert dialog is not None
     entry = dialog.get_extra_child()
@@ -270,14 +268,15 @@ def checks():
         layout = call(remote, destination, app_path + '/menus/menubar', 'org.gtk.Menus', 'Start', '(au)', ([0],))
         assert layout[0], 'GTK must export the menubar over D-Bus'
         actions = call(remote, destination, app_path, 'org.gtk.Actions', 'List')[0]
-        assert all(name in actions for name in ('find-phone', 'device', 'page-messages', 'send-files', 'quit'))
+        assert all(name in actions for name in ('find-phone', 'device', 'page-notifications', 'send-files', 'quit'))
+        assert 'page-messages' not in actions and 'new-message' not in actions
         app.sync_desktop()
         assert app.lookup_action('find-phone').get_enabled()
         assert not app.lookup_action('stop-screen').get_enabled()
         described = call(remote, destination, app_path, 'org.gtk.Actions', 'Describe', '(s)', ('find-phone',))
         assert described[0][0] is True
         assert not app.keep_in_background(win), 'Without a host, closing must exit normally'
-        assert win.close_main_call_window() is False
+        assert win.close_main_window() is False
         # A host can appear after Unity starts.
         watcher = Watcher()
         wait_for(lambda: indicator.ready)
@@ -309,8 +308,8 @@ def checks():
         click(find_id)
         assert win.client.commands[-1][2] == 'stop', 'IDs remain stable during live state changes'
         win.close(); assert not win.get_visible() and win in app.get_windows()
-        click(menu_node(tree, 'Open Page', 'Messages')[0])
-        assert win.get_visible() and win.stack.get_visible_child_name() == 'messages'
+        click(menu_node(tree, 'Open Page', 'Notifications')[0])
+        assert win.get_visible() and win.stack.get_visible_child_name() == 'notifications'
         win.close(); click(entries['Open Unity'][0]); assert win.get_visible()
         choices = []; win.choose_file = lambda: choices.append(True)
         click(entries['Send Files…'][0])

@@ -10,7 +10,7 @@ impl Plugin for Feature {
             group: "media",
             sensitive: true,
             blocked: "",
-            actions: &["volume", "mute", "refresh"],
+            actions: &["volume", "mute", "refresh", "outputs", "media_output"],
         }
     }
     fn command(&self, action: &str, data: &Value) -> Result<()> {

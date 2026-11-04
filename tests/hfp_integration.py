@@ -88,9 +88,6 @@ class HfpIntegration(TelephonyIntegration):
         # than popup debounce while the independent phone state stays offhook.
         peer.event('call_notifications', {'state':'offhook','number':''})
         for _ in range(2):
-            h.wait_for(lambda:self.notices.items and self.notices.items[-1]['title'] == 'Call in progress')
-            notification = self.notices.items[-1]['id']
-            closed = list(self.notices.closed)
             previous_id = call_id
             self.ofono.close()
             recovering = h.wait_for(lambda:snapshot() if snapshot().get('reconnecting') else None)
@@ -99,22 +96,13 @@ class HfpIntegration(TelephonyIntegration):
                 execute('hangup', {'call_id': previous_id})
             with self.assertRaisesRegex(GLib.Error,'reconnecting'):
                 execute('audio_start', {'address':'AA:BB:CC:DD:EE:FF'})
-            h.wait_for(lambda:self.notices.items[-1]['title'] == 'Reconnecting call controls…')
-            notice = self.notices.items[-1]
-            self.assertEqual(notice['replaces'],notification)
-            self.assertNotIn('hangup',notice['actions'])
-            self.assertNotIn('hold',notice['actions'])
             time.sleep(3)
             self.assertTrue(snapshot()['reconnecting'])
-            self.assertEqual(self.notices.closed,closed)
             type(self).ofono = FakeOfono()
             call = self.ofono.add('/hfp_phone/voicecall01','active')
             state = h.wait_for(lambda:snapshot() if not snapshot().get('reconnecting') and snapshot().get('calls') else None,timeout=8)
             call_id = state['calls'][0]['id']
             self.assertNotEqual(call_id,previous_id)
-            h.wait_for(lambda:self.notices.items[-1]['title'] == 'Call in progress')
-            self.assertEqual(self.notices.items[-1]['replaces'],notice['id'])
-            self.assertEqual(self.notices.closed,closed)
             self.assertEqual(complete(execute('hangup', {'call_id': previous_id}))['status'],'failed')
             success('hold', {'call_id':call_id}); h.wait_for(lambda:snapshot()['calls'][0]['state'] == 'held')
             success('unhold', {'call_id':call_id}); h.wait_for(lambda:snapshot()['calls'][0]['state'] == 'active')

@@ -68,6 +68,15 @@ class SoundIntegration(h.Integration):
   peer.send({'type':'result','id':command['id'],'ok':True,'data':{},'error':''})
   h.wait_for(lambda:json.loads(self.call(self.bus,op,'org.unityconnect.Operation1','GetState'))['status']=='completed')
   self.assertEqual(len(backend()['sets']),count)
+  phone['media_output']={'available':True,'selected':'ab'*16,'error':'','routes':[{'id':'ab'*16,'name':'Phone speaker','selected':True},{'id':'cd'*16,'name':'Headphones','selected':False}]}
+  peer.event('sound',phone);h.wait_for(lambda:state()['sound'].get('media_output',{}).get('selected')=='ab'*16)
+  op=self.call(self.bus,path,'org.unityconnect.Device1','Execute','(sss)',('sound','media_output',json.dumps({'source':'phone','output':'cd'*16})))
+  command=wire(lambda m:m['type']=='command');self.assertEqual(command['data'],{'source':'phone','output':'cd'*16});self.assertEqual(command['action'],'media_output')
+  peer.send({'type':'result','id':command['id'],'ok':True,'data':{'state':'confirmed'},'error':''})
+  h.wait_for(lambda:json.loads(self.call(self.bus,op,'org.unityconnect.Operation1','GetState'))['status']=='completed')
+  self.assertEqual(len(backend()['sets']),count)
+  for action,data in [('media_output',{'source':'desktop','output':'ab'*16}),('media_output',{'source':'phone','output':'not-a-route'}),('outputs',{'source':'phone','command':'shell'})]:
+   with self.assertRaises(GLib.Error):self.call(self.bus,path,'org.unityconnect.Device1','Execute','(sss)',('sound',action,json.dumps(data)))
   for payload in [{'source':'phone','volume':101},{'source':'phone','volume':-1},{'source':'phone','volume':.5},{'source':'desktop','volume':20,'output':'1; shutdown'},{'source':'other','volume':20}]:
    with self.assertRaises(GLib.Error):self.call(self.bus,path,'org.unityconnect.Device1','Execute','(sss)',('sound','volume',json.dumps(payload)))
   self.cli('feature',h.DEVICE,'media','--disable');h.wait_for(lambda:'desktop_sound' not in state() and 'sound' not in state())

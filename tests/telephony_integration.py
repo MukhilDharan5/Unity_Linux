@@ -60,17 +60,36 @@ class TelephonyIntegration(unittest.TestCase):
   call_id = 'ab'*16
   call = {'id':call_id,'state':'ringing','number':'+15551234','name':'Test <caller>','connect_time':0,'can_hold':True,'conference':False}
   state = {'backend':'android_telecom','calls':[call],'muted':False,'route':'phone','routes':['phone','bluetooth','speaker']}
+  state['source'] = 'unity_phone'
+  state['phone_state'] = {'calls':[{'id':'12345678-1234-1234-1234-123456789abc','capabilities':65,'simLabel':'SIM 1'}], 'muted':False, 'endpoints':[]}
+  state['phone_event'] = {'version':1,'sequence':1,'timestamp':int(__import__('time').time()*1000),'event':'CALL_INCOMING','data':{'callId':'12345678-1234-1234-1234-123456789abc'}}
   peer.event('call_control',state)
   h.wait_for(lambda: snapshot().get('call_control') == state)
-  notice = h.wait_for(lambda: next((n for n in self.notices.items if n['title']=='Incoming call'),None))
-  self.assertIn('Test &lt;caller&gt;',notice['body']); self.assertIn('answer',notice['actions'])
-  self.notices.action(notice['id'],'answer',bus=self.other)
-  peer.sock.settimeout(.15)
-  with self.assertRaises(socket.timeout): peer.read()
-  peer.sock.settimeout(5)
-  self.notices.action(notice['id'],'answer')
+  self.assertEqual(snapshot()['call_control']['phone_state']['calls'][0]['capabilities'],65)
+  self.assertEqual(snapshot()['call_control']['phone_event']['event'],'CALL_INCOMING')
+  # Generic notification mirroring cannot reintroduce Phone call controls.
+  peer.event('notifications',{'id':'phone-alert','app':'org.unityconnect.phone','title':'Phone call alert','text':'Caller','timestamp':1,'alert':True,'removed':False,'actions':[{'id':'0','title':'Answer','reply':False}]})
+  peer.event('notifications',{'id':'chat-marker','app':'test.chat','title':'Marker','text':'Message','timestamp':2,'alert':False,'removed':False,'actions':[]})
+  def notifications(): return json.loads(self.call(self.bus,self.path,'org.unityconnect.Device1','GetState'))['state'].get('notifications',{})
+  h.wait_for(lambda:'chat-marker' in notifications())
+  self.assertNotIn('phone-alert',notifications())
+  self.assertFalse(any(n['title']=='Phone call alert' for n in self.notices.items))
+  # Unity owns transport; only the separate Phone application displays call alerts.
+  self.assertFalse(any(n['title']=='Incoming call' for n in self.notices.items))
+  execute('answer',{'call_id':call_id})
   command = peer.read(); self.assertEqual((command['feature'],command['action'],command['data']),('call_control','answer',{'call_id':call_id}))
   peer.send({'type':'result','id':command['id'],'ok':True,'data':{'state':'submitted'},'error':''})
+  # Complete Phone RPC preserves UUIDs, rich arguments and raw provider results.
+  op=execute('phone',{'method':'getPhoneSettings','args':{}})
+  command=peer.read(); self.assertEqual(command['action'],'phone'); self.assertEqual(command['data']['method'],'getPhoneSettings')
+  payload={'method':'getPhoneSettings','result':{'showNumbers':True,'speedDials':{'2':'123'}}}
+  peer.send({'type':'result','id':command['id'],'ok':True,'data':payload,'error':''})
+  self.assertEqual(complete(op)['result'],payload)
+  for method,args in [('mergeCall',{'callId':'12345678-1234-1234-1234-123456789abc'}),('saveContact',{'display':'Person','fields':[{'mime':'vnd.android.cursor.item/note','value':'Notes','type':0}]}),('selectCallAccount',{'callId':'12345678-1234-1234-1234-123456789abc','simId':'sim1'})]:
+   op=execute('phone',{'method':method,'args':args}); command=peer.read(); self.assertEqual(command['data'],{'method':method,'args':args})
+   peer.send({'type':'result','id':command['id'],'ok':True,'data':{'method':method,'result':{'submitted':True}},'error':''}); self.assertEqual(complete(op)['status'],'completed')
+  for data in [{'method':'shell','args':{}},{'method':'setPhoneSettings','args':{'integration':True}},{'method':'placeCall','args':{'number':'*123#'}}]:
+   with self.assertRaises(GLib.Error): execute('phone',data)
   for action,data in [('dial',{'number':'*123#'}),('dtmf',{'tone':'12'}),('answer',{'call_id':'stale'}),('history',{'offset':-1})]:
    with self.assertRaises(GLib.Error): execute(action,data)
   op = self.call(self.bus,self.path,'org.unityconnect.Telephony1','ListContacts','(su)',('Alex',0))
@@ -126,11 +145,15 @@ class TelephonyIntegration(unittest.TestCase):
   self.assertEqual(len(audio_state()['modules']),1)
   self.assertTrue(snapshot()['call_audio']['muted'])
   self.assertFalse(any(m['sink']=='phone_sink' for m in audio_state()['loads'][loads:]))
-  # A codec/profile switch recreates endpoints under the same device address.
-  old_playback=audio_state()['modules'][0]['index']
+  # External profile choices are never overwritten by recovery ticks.
   backend_change(headphone_profile='a2dp-sink',headphone_epoch=60)
-  h.wait_for(lambda: any(m['index']!=old_playback for m in audio_state()['modules']))
-  self.assertTrue(snapshot()['call_audio']['muted']); self.assertEqual(len(audio_state()['modules']),1)
+  h.wait_for(lambda:snapshot().get('call_audio',{}).get('state')=='waiting')
+  self.assertEqual(audio_state()['headphone_profile'],'a2dp-sink')
+  __import__('time').sleep(.7)
+  self.assertEqual(audio_state()['headphone_profile'],'a2dp-sink')
+  success('audio_select',{'output':headset,'microphone':headset})
+  h.wait_for(lambda:routed('phone_source','headset_sink'))
+  self.assertTrue(snapshot()['call_audio']['muted'])
   success('audio_mute',{'muted':False})
   self.assertTrue(routed('headset_source','phone_sink'))
   # Stop restores both the phone and the headphone profiles Unity changed.
@@ -152,6 +175,28 @@ class TelephonyIntegration(unittest.TestCase):
   result=success('audio_select',{'output':'phone_sink','microphone':'laptop_speaker.monitor'})
   self.assertEqual(result['state'],'waiting'); self.assertFalse(audio_state()['modules'])
   success('audio_select',{'output':'laptop_speaker','microphone':'laptop_microphone'})
+  # Changing audio on the phone releases loopbacks without toggling profiles.
+  state['route']='phone';peer.event('call_control',state)
+  h.wait_for(lambda:not audio_state()['modules'])
+  self.assertEqual(audio_state()['profile'],'headset-audio-gateway')
+  __import__('time').sleep(.7)
+  self.assertEqual(audio_state()['profile'],'headset-audio-gateway')
+  state['calls']=[];peer.event('call_control',state)
+  h.wait_for(lambda:audio_state()['profile']=='off')
+  state['calls']=[call];state['route']='bluetooth';peer.event('call_control',state)
+  h.wait_for(lambda:snapshot()['call_control']['route']=='bluetooth')
+  success('audio_start',{'address':'AA:BB:CC:DD:EE:FF','output':'laptop_speaker','microphone':'laptop_microphone'})
+  # Switching from the computer to another Bluetooth headset also wins.
+  success('audio_stop')
+  state['phone_state']['audioSelectionVersion']=7;state['phone_state']['bluetoothAddress']='11:22:33:44:55:66';peer.event('call_control',state)
+  h.wait_for(lambda:snapshot()['call_control']['phone_state'].get('audioSelectionVersion')==7)
+  success('audio_start',{'address':'AA:BB:CC:DD:EE:FF'})
+  state['phone_state']['audioSelectionVersion']=8;state['phone_state']['bluetoothAddress']='22:33:44:55:66:77';peer.event('call_control',state)
+  h.wait_for(lambda:not audio_state()['modules'])
+  self.assertEqual(audio_state()['profile'],'headset-audio-gateway')
+  state['calls']=[];peer.event('call_control',state);h.wait_for(lambda:audio_state()['profile']=='off')
+  state['calls']=[call];peer.event('call_control',state);h.wait_for(lambda:snapshot()['call_control']['calls'])
+  success('audio_start',{'address':'AA:BB:CC:DD:EE:FF','output':'laptop_speaker','microphone':'laptop_microphone'})
   # A local link failure is surfaced and retried once the device recovers.
   backend_change(fail_source='usb_microphone')
   result=success('audio_select',{'output':'laptop_speaker','microphone':'usb_microphone'})

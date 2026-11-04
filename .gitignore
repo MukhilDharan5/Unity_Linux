@@ -1,0 +1,9 @@
+/target/
+/.tools/
+/dist/
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+*.keystore
+*.jks

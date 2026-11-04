@@ -16,6 +16,7 @@ mod lan;
 mod phone_alerts;
 mod phone_media;
 mod receipts;
+mod scrcpy;
 mod screen_session;
 mod sound;
 use anyhow::{bail, Context, Result};
@@ -126,6 +127,7 @@ struct State {
     audio: Option<audio_session::AudioSession>,
     screens: HashMap<String, screen_session::ScreenSession>,
     screen_frames: HashMap<String, ScreenFrame>,
+    scrcpy: HashMap<String, scrcpy::Session>,
     trust: TrustStore,
     devices: BTreeMap<String, Device>,
     sessions: HashMap<String, Sessions>,
@@ -288,6 +290,20 @@ impl Engine {
             if device.is_empty() || id == device {
                 d.state.remove("call_audio");
             }
+        }
+    }
+    async fn yield_call_audio(&self, device: &str) {
+        if let Err(error) = self
+            .call_audio
+            .lock()
+            .await
+            .yield_to_phone(&self.dir, device)
+            .await
+        {
+            tracing::warn!(%error, "Call audio release pending");
+        }
+        if let Some(d) = self.state.lock().await.devices.get_mut(device) {
+            d.state.remove("call_audio");
         }
     }
     async fn publish_hfp(&self) {
@@ -491,12 +507,24 @@ impl Engine {
                     .start(
                         &self.dir,
                         device,
-                        data["address"].as_str().unwrap(),
-                        data["output"].as_str().unwrap_or(""),
-                        data["microphone"].as_str().unwrap_or(""),
-                        d.state
-                            .get("call_control")
-                            .is_some_and(|v| v["muted"] == true),
+                        call_audio::StartRequest {
+                            address: data["address"].as_str().unwrap(),
+                            output: data["output"].as_str().unwrap_or(""),
+                            microphone: data["microphone"].as_str().unwrap_or(""),
+                            muted: d
+                                .state
+                                .get("call_control")
+                                .is_some_and(|v| v["muted"] == true),
+                            phone_bluetooth_address: d
+                                .state
+                                .get("call_control")
+                                .and_then(|v| v["phone_state"]["bluetoothAddress"].as_str())
+                                .unwrap_or(""),
+                            phone_audio_selection_version: d
+                                .state
+                                .get("call_control")
+                                .and_then(|v| v["phone_state"]["audioSelectionVersion"].as_u64()),
+                        },
                     )
                     .await?
             }
@@ -511,6 +539,7 @@ impl Engine {
                     .await?
             }
             "audio_stop" => router.stop(&self.dir, device).await?,
+            "audio_yield" => router.yield_to_phone(&self.dir, device).await?,
             "audio_mute" => {
                 router
                     .mute(&self.dir, device, data["muted"].as_bool().unwrap())
@@ -626,6 +655,7 @@ impl Engine {
         s.trust = next;
         audio_session::cancel_device(&s, id);
         screen_session::cancel_device(&mut s, id);
+        scrcpy::cancel_device(&s, id);
         if let Some(sess) = s.sessions.remove(id) {
             for link in sess.0 {
                 link.stop.send(true).ok();
@@ -641,6 +671,7 @@ impl Engine {
         let mut s = self.state.lock().await;
         audio_session::cancel_device(&s, id);
         screen_session::cancel_device(&mut s, id);
+        scrcpy::cancel_device(&s, id);
         let session = s
             .sessions
             .get(id)
@@ -682,11 +713,14 @@ impl Engine {
         if feature == "screen" && !enabled {
             screen_session::cancel_device(&mut s, id);
         }
+        if feature == "scrcpy" && !enabled {
+            scrcpy::cancel_device(&s, id);
+        }
         if let Some(session) = s.sessions.get(id).filter(|_| {
             s.devices.get(id).is_some_and(|d| {
                 d.capabilities
                     .iter()
-                    .any(|c| matches!(c.id.as_str(), "lock" | "desktop_media" | "sound"))
+                    .any(|c| matches!(c.id.as_str(), "lock" | "scrcpy" | "desktop_media" | "sound"))
             })
         }) {
             for link in &session.0 {
@@ -751,6 +785,9 @@ impl Engine {
             o.status = "cancelled".into();
             o.error =
                 "Cancelled locally; remote actions already dispatched may have occurred".into();
+        }
+        for screen in s.scrcpy.values().filter(|screen| screen.operation == id) {
+            screen.stop.send(true).ok();
         }
         if let Some(audio) = s.audio.as_ref().filter(|audio| audio.operation == id) {
             audio.stop.send(true).ok();
@@ -836,6 +873,7 @@ impl Engine {
             .iter()
             .map(|a| a.operation.clone())
             .chain(s.screens.values().map(|screen| screen.operation.clone()))
+            .chain(s.scrcpy.values().map(|screen| screen.operation.clone()))
             .collect();
         let expired: Vec<_> = s
             .operations
@@ -891,6 +929,11 @@ impl Engine {
         };
         let screen_work = if feature == "screen" {
             Some(screen_session::prepare(&mut s, device, action, &data, &id)?)
+        } else {
+            None
+        };
+        let scrcpy_work = if feature == "scrcpy" {
+            Some(scrcpy::prepare(&mut s, device, action, &data, &id)?)
         } else {
             None
         };
@@ -952,7 +995,7 @@ impl Engine {
                 && (a.starts_with("hfp_")
                     || hfp
                         && !a.starts_with("audio_")
-                        && !matches!(a.as_str(), "dial" | "contacts" | "history"))
+                        && !matches!(a.as_str(), "dial" | "contacts" | "history" | "phone"))
             {
                 let result = engine.hfp_operation(&call_device, &a, &data, &op).await;
                 match result {
@@ -981,6 +1024,10 @@ impl Engine {
             }
             if let Some(work) = audio_work {
                 engine.run_audio_operation(&op, &tx, work).await;
+                return;
+            }
+            if let Some(work) = scrcpy_work {
+                engine.run_scrcpy(&op, &tx, work).await;
                 return;
             }
             if let Some(work) = screen_work {
@@ -1292,6 +1339,15 @@ impl Engine {
         )
         .await??;
         match hello {
+            Message::ScrcpyHello {
+                version,
+                device_id,
+                token,
+                channel: stream_channel,
+            } if channel.is_none() || channel == Some(Channel::Screen) => {
+                self.accept_scrcpy(version, &device_id, &token, stream_channel, kind, tls)
+                    .await
+            }
             Message::AudioHello {
                 version,
                 device_id,
@@ -1483,19 +1539,22 @@ impl Engine {
  Message::Ping=>{t.send(&Message::Pong).await?},Message::Pong=>{},
  Message::Capabilities{capabilities}=>{unity_protocol::validate_hello(1,&id,"device",&capabilities)?;let mut s=self.state.lock().await;if let Some(link)=s.sessions.get_mut(&id).and_then(|links|links.0.iter_mut().find(|l|l.generation==generation)){link.biometric_auth=capabilities.iter().any(|c|c.id=="authentication" && c.status==Availability::Available);}
 if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities(&capabilities);let allowed:Vec<_>=d.capabilities.iter().filter(|c|c.status==Availability::Available).map(|c|c.id.clone()).collect();d.state.retain(|f,_|f == "transport" || (f == "desktop_sound" && allowed.iter().any(|a| a=="sound")) || (f == "call_audio" && allowed.iter().any(|a| a=="call_control")) || allowed.contains(f));if !allowed.iter().any(|f| f=="audio"){audio_session::cancel_device(&s,&id);}
- if !allowed.iter().any(|f| f=="screen"){screen_session::cancel_device(&mut s,&id);}}drop(s);if !self.device(&id).await?.capabilities.iter().any(|c| c.id=="call_control" && c.status==Availability::Available) { self.stop_call_audio(&id).await; }self.changed.send(id.clone()).ok();},
+ if !allowed.iter().any(|f| f=="screen"){screen_session::cancel_device(&mut s,&id);}
+ if !allowed.iter().any(|f| f=="scrcpy"){scrcpy::cancel_device(&s,&id);}}drop(s);if !self.device(&id).await?.capabilities.iter().any(|c| c.id=="call_control" && c.status==Availability::Available) { self.stop_call_audio(&id).await; }self.changed.send(id.clone()).ok();},
  Message::Request { id: request_id, feature, action, data } => {
  if let Ok(permit) = self.request_limit.clone().try_acquire_owned() {
  let engine=self.clone(); let device=id.clone();let generation=generation.clone();
  tokio::spawn(async move { let _permit=permit; engine.phone_request(device,generation,request_id,feature,action,data).await; });
  } else { t.send(&Message::Result { id:request_id,ok:false,data:Value::Null,error:"Too many desktop requests".into() }).await?; }
  },
- Message::Event{feature,data}=>{
+ Message::Event{feature,mut data}=>{
  // Laptop snapshots and foreign-origin media are display-only. Drop echoes
  // before cache/dispatch so they can never become phone-native sessions.
  if feature=="sound" && data["origin"]!="phone" || feature=="desktop_media" || feature=="media" && data.get("origin").is_some_and(|o| o!="phone") { continue; }
  let validation=unity_plugins::plugin(&feature).context("unknown event feature").and_then(|p|p.event(&data));
  if let Err(error)=validation {invalid_events=invalid_events.saturating_add(1);tracing::warn!(feature=%feature.chars().take(64).collect::<String>(),error=%error,"Rejected feature update; connection retained");if invalid_events>=8{bail!("Too many invalid feature updates")};continue;}
+ // Phone owns all call alerts and actions, including with older companions.
+ if feature=="notifications" && data["app"]=="org.unityconnect.phone" { data=json!({"id":data["id"],"removed":true}); }
  let allowed={let s=self.state.lock().await;let d=s.devices.get(&id).context("revoked device")?;!d.disabled.contains(&feature)&&!(feature=="sound" && d.disabled.iter().any(|f|f=="media"))&&d.capabilities.iter().any(|c|c.id==feature&&c.status==Availability::Available)};
  if !allowed{continue};
  if feature=="clipboard" { self.clipboard.received(&id,&generation,data["text"].as_str().unwrap()); }
@@ -1505,7 +1564,21 @@ if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities
  if d.state.get("call_control").is_none_or(|v| v["backend"]!="bluetooth_hfp") { d.state.insert("call_control".into(),data); }
  drop(state);self.publish_hfp().await;continue;
  }
- if feature=="call_control" && (data["calls"].as_array().is_some_and(|c| c.is_empty()) || data["route"]!="bluetooth") { self.stop_call_audio(&id).await; }
+ if feature=="call_control" {
+  let user_changed = {
+   let state=self.state.lock().await;
+   state.devices.get(&id).and_then(|d|d.state.get("call_audio")).is_some_and(|audio| {
+    let expected=audio["phone_audio_selection_version"].as_u64(); let incoming=data["phone_state"]["audioSelectionVersion"].as_u64();
+    let later=expected.zip(incoming).is_some_and(|(a,b)|b>a);
+    let same_or_new=expected.zip(incoming).is_none_or(|(a,b)|b>=a);
+    let changed_device=same_or_new && audio["phone_bluetooth_address"].as_str().filter(|s|!s.is_empty()).zip(data["phone_state"]["bluetoothAddress"].as_str()).is_some_and(|(a,b)|!a.eq_ignore_ascii_case(b));
+    later || changed_device
+   })
+  };
+  let phone_live=data["phone_state"]["calls"].as_array().is_some_and(|calls|calls.iter().any(|c|c["state"].as_i64().is_some_and(|state| !matches!(state,7|10))));
+  if data["calls"].as_array().is_some_and(|c| c.is_empty()) && !phone_live { self.stop_call_audio(&id).await; }
+  else if data["route"]!="bluetooth" || user_changed { self.yield_call_audio(&id).await; }
+ }
  if feature=="files" {
  let clipboard_request={let state=self.state.lock().await;state.operations.get(data["id"].as_str().unwrap_or("")).is_some_and(|o|o.device==id&&o.generation==generation&&o.feature=="photos"&&o.action=="copy"&&o.status=="running")};
  if gallery.event(&data,clipboard_request)?{continue;}
@@ -1522,10 +1595,11 @@ if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities
  let mut s=self.state.lock().await;let d=s.devices.get_mut(&id).context("revoked device")?;
  self.receipts.received(&d.name, &feature, &value);
  self.phone_alerts.received(&id, &generation, &feature, &value);
- if feature=="notifications"{let notifications=d.state.entry(feature.clone()).or_insert_with(||json!({})).as_object_mut().context("invalid notification state")?;let key=value["id"].as_str().context("missing notification ID")?.to_string();if value["removed"].as_bool().unwrap_or(false){notifications.remove(&key);}else{if notifications.len()>=200{notifications.clear()};notifications.insert(key,value);}}else if feature=="sms" {let previous=d.state.entry(feature).or_insert_with(||json!({}));previous["revision"]=value["revision"].clone();if let Some(message)=value["message_id"].as_str() {if !previous["reports"].is_object(){previous["reports"]=json!({});}let reports=previous["reports"].as_object_mut().unwrap();if reports.len()>=100&&!reports.contains_key(message){reports.clear();}reports.insert(message.into(),value);}}else if feature=="media"{artwork::phone_event(d,value);}else{d.state.insert(feature,value);}
+ if feature=="notifications"{let notifications=d.state.entry(feature.clone()).or_insert_with(||json!({})).as_object_mut().context("invalid notification state")?;let key=value["id"].as_str().context("missing notification ID")?.to_string();if value["removed"].as_bool().unwrap_or(false){notifications.remove(&key);}else{if notifications.len()>=200{notifications.clear()};notifications.insert(key,value);}}else if feature=="sms" && value["source"]=="unity_messages" {d.state.insert(feature,value);}else if feature=="sms" {let previous=d.state.entry(feature).or_insert_with(||json!({}));previous["revision"]=value["revision"].clone();if let Some(message)=value["message_id"].as_str() {if !previous["reports"].is_object(){previous["reports"]=json!({});}let reports=previous["reports"].as_object_mut().unwrap();if reports.len()>=100&&!reports.contains_key(message){reports.clear();}reports.insert(message.into(),value);}}else if feature=="media"{artwork::phone_event(d,value);}else{d.state.insert(feature,value);}
  drop(s);self.changed.send(id.clone()).ok();
  },
- Message::Result{id:op,ok,data,error}=>{self.clipboard.result(&id,&generation,&op,ok);if error.len()>512||serde_json::to_vec(&data)?.len()>unity_protocol::MAX_TEXT{bail!("operation response too large")};if !ok && self.phone_audio_failed(&id,&generation,&op,&error).await {continue;}let operation=self.state.lock().await.operations.get(&op).filter(|o|o.device==id&&o.generation==generation&&o.status=="running").cloned();if let Some(operation)=operation{
+ Message::Result{id:op,ok,data,error}=>{self.clipboard.result(&id,&generation,&op,ok);if error.len()>512||serde_json::to_vec(&data)?.len()>unity_protocol::MAX_TEXT{bail!("operation response too large")};if !ok && self.phone_audio_failed(&id,&generation,&op,&error).await {continue;}
+if !ok && self.scrcpy_failed(&id,&generation,&op,&error).await {self.finish(&op,false,data,error).await;continue;}let operation=self.state.lock().await.operations.get(&op).filter(|o|o.device==id&&o.generation==generation&&o.status=="running").cloned();if let Some(operation)=operation{
 if operation.feature=="photos" && operation.action=="get" && ok {
  let file=gallery_files.remove(&op).filter(|_|data["transfer_id"].as_str()==Some(op.as_str()));
  if let Some(path)=file {let mut data=data;data["received_path"]=json!(path);self.finish(&op,true,data,String::new()).await;}
@@ -1543,6 +1617,7 @@ if operation.feature=="photos" && operation.action=="copy" {
  match result {Ok(value)=>engine.finish(&op,true,value,String::new()).await,Err(error)=>engine.finish(&op,false,Value::Null,error.to_string()).await}
  });continue;
 }
+if operation.feature=="scrcpy" {if !ok {scrcpy::cancel_device(&*self.state.lock().await,&id);self.finish(&op,false,data,error).await;}continue;}
 if operation.feature=="audio" || operation.feature=="screen" {if !ok {let mut state=self.state.lock().await; if operation.feature=="audio" {audio_session::cancel_device(&state,&id);}else{screen_session::cancel_device(&mut state,&id);}drop(state);self.finish(&op,false,data,error).await;}continue;}
 if ok{unity_plugins::previews::validate_result(&operation.feature,&operation.action,&data)?;if operation.feature=="call_control" { unity_plugins::call_control::validate_result(&operation.action,&data)?; }}self.finish(&op,ok,data,error).await}},
  _=>bail!("unexpected session message")
@@ -1608,6 +1683,7 @@ fn retire_generation(
 ) {
     audio_session::cancel_generation(state, device, generation);
     screen_session::cancel_generation(state, device, generation);
+    scrcpy::cancel_generation(state, device, generation);
     for operation in state
         .operations
         .values_mut()

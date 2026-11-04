@@ -6,11 +6,12 @@ impl Plugin for Feature {
     fn spec(&self) -> Spec {
         Spec {
             id: "call_control",
-            title: "Call management",
+            title: "Unity Phone bridge",
             group: "telephony",
             sensitive: true,
             blocked: "",
             actions: &[
+                "phone",
                 "refresh",
                 "dial",
                 "answer",
@@ -26,6 +27,7 @@ impl Plugin for Feature {
                 "audio_devices",
                 "audio_start",
                 "audio_stop",
+                "audio_yield",
                 "audio_mute",
                 "audio_select",
                 "hfp_devices",
@@ -35,6 +37,9 @@ impl Plugin for Feature {
     }
     fn command(&self, action: &str, data: &Value) -> Result<()> {
         validate_command(self.spec(), action, data)?;
+        if action == "phone" {
+            return crate::phone::validate(data);
+        }
         let allowed: &[&str] = match action {
             "dial" => {
                 number(text(data, "number", 64)?)?;

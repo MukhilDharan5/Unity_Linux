@@ -1,5 +1,19 @@
 # Unity Linux
 
+Part of [Unity](https://github.com/MukhilDharan5/Unity). This is an independent repository. See [repository scope and dependencies](docs/repository.md) and the [Core / Basic / Advanced definitions](https://github.com/MukhilDharan5/Unity/blob/main/README.md#unity-core-basic-and-advanced). The current sources are combined builds; separate tier builds are not implemented.
+
+
+The current companion is **Unity 0.1.42**, using the original application name/package. Install **Unity Phone 1.0.1** for its approved signer, set Unity Phone as the default Phone app and enable companion access. The Fedora client consumes complete Phone call state/events via Unity and refreshes visible history/contact searches after provider changes. [Calling setup](docs/telephony.md).
+
+Companion **0.1.39** fixes scrcpy closing shortly after startup. **Open scrcpy** now runs the saved-credential unlock command first when remote unlock is enabled, then starts sharing. The upstream icon assets are included in Linux installs.
+
+Companion **0.1.38** makes scrcpy the main phone-sharing action in both apps and the Linux menu. [Automatic phone unlock](docs/scrcpy.md#wake-and-unlock) can use a PIN/password saved locally in your desktop keyring. Run `unityctl unlock-setup DEVICE_ID` once, then `unityctl unlock DEVICE_ID`.
+
+Companion Preview **0.1.37** adds [scrcpy phone mirroring and control through
+Shizuku](docs/scrcpy.md), without USB/ADB pairing or a capture prompt per session.
+Use **Remote Control → Phone screen with scrcpy**, `unityctl mirror DEVICE_ID`
+or `unityctl unlock DEVICE_ID` for a wake/keyguard-dismiss attempt.
+
 Use [Bluetooth plus your phone's own hotspot](docs/direct-hotspot.md) without a separate router. Companion **0.1.36** and the Linux update fix hotspot routing, encrypted address discovery and stale LAN sessions after switching networks.
 
 Unity exports matching action menus for Orbit Global Menu and a GNOME AppIndicator: sharing, playback/volume, ringer/hotspot, audio routing, screen modes, feature switches and saved desktop preferences. Closing the window can keep the indicator available; Quit exits the frontend. See [GNOME menus and indicator setup](docs/gnome.md#global-menu-and-top-bar-indicator).
@@ -14,7 +28,7 @@ Companion Preview **0.1.26** adds [phone fingerprint approval for sudo and login
 
 Companion Preview **0.1.25** adds [campus/public Wi-Fi fixes](docs/public-wifi.md): encrypted Bluetooth address refresh, campus address and IPv6 support, a compatible listening port, Wi-Fi routing and network privacy review. All network application data requires pinned TLS 1.3; plaintext discovery is removed.
 
-The Linux project contains the independent Rust `unityd` service, a versioned D-Bus API, `unityctl`, and a GTK4/libadwaita client. Closing or removing the graphical client does not stop the service. The [Android companion](../Unity_Android/README.md) is a separate project that speaks the same [wire protocol](docs/protocol.md).
+The Linux project contains the independent Rust `unityd` service, a versioned D-Bus API, `unityctl`, and a GTK4/libadwaita client. Closing or removing the graphical client does not stop the service. The [Android companion](https://github.com/MukhilDharan5/Unity_Android/blob/main/README.md) is a separate project that speaks the same [wire protocol](docs/protocol.md).
 
 ```text
 unityd/            Tokio user daemon
@@ -37,6 +51,7 @@ Run these commands from `Unity_Linux/`:
 ```sh
 ./scripts/fedora-deps.sh
 source scripts/env.sh
+python3 scripts/setup-scrcpy.py
 ./scripts/build.sh
 python3 scripts/install.py
 systemctl --user daemon-reload
@@ -62,7 +77,7 @@ The daemon's state needs a Linux filesystem that enforces ownership and permissi
 - [Received file, link and text notifications](docs/received-items.md)
 - [Firefox extension connection](docs/firefox-companion.md)
 
-The [master README](../README.md) shows screenshots of both applications.
+See [Unity](https://github.com/MukhilDharan5/Unity) for the project overview and feature tiers. Linux screenshots remain in `docs/images/`.
 
 [Laptop audio on phone](docs/audio-routing.md) is available from the Media page with companion 0.1.3+, PipeWire-Pulse/PulseAudio and pulseaudio-utils. Update both the daemon and Android app to use it.
 
@@ -74,7 +89,7 @@ Phone sound (ringer / DND) is in Media. Phone Mobile Hotspot, connected Bluetoot
 
 With companion 0.1.9, receiving a file, link or shared text creates a native notification on either device. Tap it to open that exact item; Android text alerts also offer Copy text. Enable phone alerts in Features → Notifications. See [received-item notifications](docs/received-items.md).
 
-[Calls and SMS](docs/telephony.md) now include desktop dialing, contacts, recent calls, native Answer/Reject alerts, in-call controls, Bluetooth computer audio and carrier report tracking.
+[Unity Phone](https://github.com/MukhilDharan5/Unity_Phone/blob/main/linux/README.md) provides the separate libadwaita phone mirror, call windows, contacts and history. Unity transports its state and commands and retains [SMS and Bluetooth audio transport](docs/telephony.md); the main Unity app has no call controls.
 
 Companion 0.1.13 adds [phone control of the shared laptop screen](docs/screen-and-lock.md), an Android keyboard toggle, and a laptop-display-off option in both apps. The panel restores when sharing ends or its connection is lost; KDE unattended startup and panel power-off/restoration were checked on the real desktop; phone gestures and end-to-end latency still need physical-device validation.
 

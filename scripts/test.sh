@@ -31,5 +31,9 @@ dbus-run-session -- python3 tests/audio_integration.py
 dbus-run-session -- python3 tests/audio_transport_integration.py
 dbus-run-session -- python3 tests/screen_integration.py
 dbus-run-session -- python3 tests/screen_capture_test.py
+dbus-run-session -- python3 tests/gnome_capture_test.py
 python3 tests/display_guard_test.py
+python3 tests/scrcpy_bridge_test.py
+python3 tests/phone_unlock_test.py
+dbus-run-session -- python3 tests/scrcpy_integration.py
 dbus-run-session -- python3 tests/launcher.py

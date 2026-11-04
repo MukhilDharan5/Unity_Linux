@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Consent-based PipeWire capture. stdout contains length-prefixed JPEG only."""
+"""Portal or explicitly enabled GNOME capture. stdout is length-prefixed JPEG only."""
 import math
 import argparse
 import json
@@ -22,6 +22,96 @@ PATH = '/org/freedesktop/portal/desktop'
 SCREEN = 'org.freedesktop.portal.ScreenCast'
 REMOTE = 'org.freedesktop.portal.RemoteDesktop'
 APP_ID = 'org.unityconnect.Unity.Screen'
+MUTTER_SCREEN = 'org.gnome.Mutter.ScreenCast'
+MUTTER_REMOTE = 'org.gnome.Mutter.RemoteDesktop'
+
+
+def gnome_unattended(bus):
+    """Only use native capture after setup-screen-sharing.py's explicit grant."""
+    try:
+        owner = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'NameHasOwner', GLib.Variant('(s)', (MUTTER_SCREEN,)), None,
+            Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        if not owner: return False
+        permission = bus.call_sync('org.freedesktop.impl.portal.PermissionStore',
+            '/org/freedesktop/impl/portal/PermissionStore', 'org.freedesktop.impl.portal.PermissionStore',
+            'GetPermission', GLib.Variant('(sss)', ('unity-authorized', 'gnome-screen-sharing', APP_ID)),
+            None, Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        return permission == ['yes']
+    except GLib.Error:
+        return False
+
+
+class GnomeSession:
+    """Mutter's session-bound ScreenCast/RemoteDesktop API; no network listener."""
+    def __init__(self, bus, loop, cancel):
+        self.bus, self.loop, self.cancel = bus, loop, cancel
+        self.screen = self.remote = self.stream = None
+        self.subscriptions = []
+
+    def call(self, destination, path, interface, method, signature=None, values=()):
+        return self.bus.call_sync(destination, path, interface, method,
+            GLib.Variant(signature, values) if signature else None, None,
+            Gio.DBusCallFlags.NONE, 5000, None)
+
+    def watch(self, destination, interface, path, signal_name, callback):
+        self.subscriptions.append(self.bus.signal_subscribe(destination, interface, signal_name,
+            path, None, Gio.DBusSignalFlags.NONE, callback))
+
+    def start(self, control, virtual, output):
+        properties = {}
+        if control:
+            self.remote = self.call(MUTTER_REMOTE, '/org/gnome/Mutter/RemoteDesktop', MUTTER_REMOTE,
+                'CreateSession').unpack()[0]
+            session_id = self.call(MUTTER_REMOTE, self.remote, 'org.freedesktop.DBus.Properties',
+                'Get', '(ss)', (MUTTER_REMOTE + '.Session', 'SessionId')).unpack()[0]
+            properties['remote-desktop-session-id'] = GLib.Variant('s', session_id)
+            self.watch(MUTTER_REMOTE, MUTTER_REMOTE + '.Session', self.remote, 'Closed', lambda *args: self.cancel())
+        self.screen = self.call(MUTTER_SCREEN, '/org/gnome/Mutter/ScreenCast', MUTTER_SCREEN,
+            'CreateSession', '(a{sv})', (properties,)).unpack()[0]
+        self.watch(MUTTER_SCREEN, MUTTER_SCREEN + '.Session', self.screen, 'Closed', lambda *args: self.cancel())
+        options = {'cursor-mode': GLib.Variant('u', 1)}
+        self.stream = self.call(MUTTER_SCREEN, self.screen, MUTTER_SCREEN + '.Session',
+            'RecordVirtual' if virtual else 'RecordMonitor', '(a{sv})' if virtual else '(sa{sv})',
+            (options,) if virtual else (output['name'], options)).unpack()[0]
+        nodes = []
+        def added(*args):
+            nodes.append(args[-1].unpack()[0]); self.loop.quit()
+        self.watch(MUTTER_SCREEN, MUTTER_SCREEN + '.Stream', self.stream, 'PipeWireStreamAdded', added)
+        timer = GLib.timeout_add_seconds(10, lambda: (self.loop.quit(), GLib.SOURCE_REMOVE)[1])
+        try:
+            self.call(MUTTER_REMOTE if control else MUTTER_SCREEN,
+                self.remote if control else self.screen,
+                (MUTTER_REMOTE if control else MUTTER_SCREEN) + '.Session', 'Start')
+            if not nodes: self.loop.run()
+            if not nodes: raise RuntimeError('GNOME did not create the screen stream')
+        finally:
+            if GLib.MainContext.default().find_source_by_id(timer): GLib.source_remove(timer)
+        parameters = self.call(MUTTER_SCREEN, self.stream, 'org.freedesktop.DBus.Properties',
+            'Get', '(ss)', (MUTTER_SCREEN + '.Stream', 'Parameters')).unpack()[0]
+        # A virtual monitor's dimensions are negotiated by PipeWire, then read by the guard.
+        return nodes[0], {'source_type': 4 if virtual else 1, 'size': parameters.get('size')}
+
+    def notify(self, method, values):
+        if method == 'NotifyPointerMotionAbsolute':
+            signature, values = '(sdd)', (self.stream, *values[1:])
+        elif method == 'NotifyKeyboardKeysym':
+            signature, values = '(ub)', (values[0], bool(values[1]))
+        elif method == 'NotifyPointerButton':
+            signature, values = '(ib)', (values[0], bool(values[1]))
+        elif method == 'NotifyPointerAxis':
+            signature, values = '(ddu)', (*values, 0)
+        else: raise ValueError('Unsupported GNOME input method')
+        return self.call(MUTTER_REMOTE, self.remote, MUTTER_REMOTE + '.Session', method, signature, values)
+
+    def close(self):
+        for subscription in self.subscriptions: self.bus.signal_unsubscribe(subscription)
+        self.subscriptions.clear()
+        for destination, path in [(MUTTER_REMOTE, self.remote), (MUTTER_SCREEN, self.screen)]:
+            if path:
+                try: self.call(destination, path, destination + '.Session', 'Stop')
+                except GLib.Error: pass  # Linked sessions can stop together.
+        self.remote = self.screen = None
 
 
 def output_config():
@@ -71,8 +161,9 @@ class GuardClient:
     def close(self):
         with self.lock:
             if self.process.stdin: self.process.stdin.close()
-            try: self.process.wait(timeout=1)
-            except subprocess.TimeoutExpired: pass  # The independent guard finishes restoration.
+            # Keep the GNOME session/virtual monitor alive until restoration has
+            # finished. Removing its last active output first can hang Mutter.
+            self.process.wait()
             if self.process.stdout: self.process.stdout.close()
 
 
@@ -94,6 +185,7 @@ class Capture:
             self.registered = True
         except GLib.Error: pass  # Older portals retain their ordinary approval flow.
         self.session = None
+        self.native = None
         self.request = None
         self.pipeline = None
         self.loop = GLib.MainLoop()
@@ -175,6 +267,7 @@ class Capture:
         self.signals.clear()
         if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
+        if self.native: self.native.close(); self.native = None
         for path, interface in [(self.request, 'org.freedesktop.portal.Request'), (self.inhibit, 'org.freedesktop.portal.Request'),
                                 (self.session, 'org.freedesktop.portal.Session')]:
             if path:
@@ -184,7 +277,7 @@ class Capture:
                 except GLib.Error:
                     pass
 
-    def run(self):
+    def portal_source(self):
         props = self.bus.call_sync(PORTAL, PATH, 'org.freedesktop.DBus.Properties', 'GetAll',
             GLib.Variant('(s)', (SCREEN,)), GLib.VariantType.new('(a{sv})'),
             Gio.DBusCallFlags.NONE, 10000, None).unpack()[0]
@@ -240,19 +333,44 @@ class Capture:
             raise RuntimeError('The desktop did not create the requested phone display')
         self.node = int(node)
         self.logical_size = stream_props.get('logical_size', size)
+        return node, stream_props
+
+    def gnome_source(self):
+        baseline = output_config()
+        self.virtual = self.phone_display or self.extended_display
+        self.before_outputs = {o['name'] for o in baseline}
+        panel = next((o for o in baseline if o.get('type') == 7 and o.get('enabled')), None)
+        if self.virtual and (not panel or not self.state_dir or (self.phone_display and not self.control)):
+            raise RuntimeError('An active laptop display and state directory are required for phone display mode')
+        output = panel or next((o for o in baseline if o.get('enabled') and o.get('primary')), None)
+        if output is None: raise RuntimeError('No active GNOME monitor is available')
+        mode = next((m for m in output['modes'] if m['id'] == output['currentModeId']), None)
+        if self.virtual and mode: self.virtual_size = (mode['size']['width'], mode['size']['height'])
+        self.native = GnomeSession(self.bus, self.loop, self.cancel)
+        node, stream_props = self.native.start(self.control, self.virtual, output)
+        self.node = int(node)
+        self.logical_size = stream_props.get('size')
+        self.devices = 3 if self.control else 0
+        return node, stream_props
+
+    def run(self):
+        node, stream_props = self.gnome_source() if gnome_unattended(self.bus) else self.portal_source()
+        size = stream_props.get('size')
         try:
             self.inhibit = self.bus.call_sync(PORTAL, PATH, 'org.freedesktop.portal.Inhibit', 'Inhibit',
                 GLib.Variant('(sua{sv})', ('', 12, {'reason': GLib.Variant('s', 'Unity screen sharing')})),
                 GLib.VariantType.new('(o)'), Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
         except GLib.Error: pass
         # PipeWire may omit size. Negotiate it on the source pad before scaling.
-        reply, fd_list = self.bus.call_with_unix_fd_list_sync(PORTAL, PATH, SCREEN,
-            'OpenPipeWireRemote', GLib.Variant('(oa{sv})', (self.session, {})),
-            GLib.VariantType.new('(h)'), Gio.DBusCallFlags.NONE, 10000, None, None)
-        fd = fd_list.get(reply.unpack()[0])
+        fd = None
+        if not self.native:
+            reply, fd_list = self.bus.call_with_unix_fd_list_sync(PORTAL, PATH, SCREEN,
+                'OpenPipeWireRemote', GLib.Variant('(oa{sv})', (self.session, {})),
+                GLib.VariantType.new('(h)'), Gio.DBusCallFlags.NONE, 10000, None, None)
+            fd = fd_list.get(reply.unpack()[0])
         try:
             self.pipeline = Gst.parse_launch(
-                f'pipewiresrc name=source fd={fd} path={int(node)} do-timestamp=true ! '
+                f'pipewiresrc name=source ' + (f'fd={fd} ' if fd is not None else '') + f'path={int(node)} do-timestamp=true ! '
                 + (f'video/x-raw,width={self.virtual_size[0]},height={self.virtual_size[1]} ! ' if self.virtual_size else '')
                 + 'queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! '
                 'videorate drop-only=true ! video/x-raw,framerate=15/1 ! videoconvert ! videoscale name=scale add-borders=false ! '
@@ -288,7 +406,7 @@ class Capture:
                     self.loop.quit()
 
             bus.connect('message', message)
-            subscription = self.bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Session',
+            subscription = None if self.native else self.bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Session',
                 'Closed', self.session, None, Gio.DBusSignalFlags.NONE, lambda *args: self.cancel())
             sink = self.pipeline.get_by_name('frames')
 
@@ -322,13 +440,15 @@ class Capture:
                 'display_on': True, 'phone_primary': False, 'display_error': ''})
             worker.start()
             self.loop.run()
-            self.bus.signal_unsubscribe(subscription)
+            if subscription is not None: self.bus.signal_unsubscribe(subscription)
             if self.error and not self.cancelled:
                 raise RuntimeError(self.error)
         finally:
+            if self.native and self.guard:
+                self.guard.close(); self.guard = None
             if self.pipeline:
                 self.pipeline.set_state(Gst.State.NULL)
-            os.close(fd)
+            if fd is not None: os.close(fd)
 
     def prepare_display(self):
         # Mutter creates the virtual output only after PipeWire negotiates video.
@@ -358,6 +478,7 @@ class Capture:
         print(json.dumps(value, ensure_ascii=True), file=sys.stderr, flush=True)
 
     def remote(self, method, signature, values):
+        if self.native: return self.native.notify(method, values)
         return self.bus.call_sync(PORTAL, PATH, REMOTE, method, GLib.Variant(signature, (self.session, {}, *values)),
             None, Gio.DBusCallFlags.NONE, 2000, None)
 
@@ -443,13 +564,39 @@ class Capture:
         GLib.idle_add(self.cancel)
 
 
+def supervise_gnome(command):
+    """Keep native ownership in a worker that restores on launcher/daemon death.
+
+    stdout/stderr go straight to the daemon. Only commands have a relay pipe;
+    killing this launcher closes that pipe, so the worker restores the physical
+    panel before disconnecting its Mutter session and removing the virtual one.
+    """
+    worker = subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0)
+    try:
+        while worker.poll() is None:
+            if not select.select([sys.stdin], [], [], .25)[0]: continue
+            chunk = os.read(sys.stdin.fileno(), 4096)
+            if not chunk: break
+            view = memoryview(chunk)
+            while view: view = view[os.write(worker.stdin.fileno(), view):]
+    except BrokenPipeError:
+        pass
+    finally:
+        worker.stdin.close()
+    try: return worker.wait(timeout=1)
+    except subprocess.TimeoutExpired: return 0  # Independent restoration can finish after the launcher exits.
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--control', action='store_true')
     parser.add_argument('--state-dir', type=Path)
     parser.add_argument('--phone-display', action='store_true')
     parser.add_argument('--extended-display', action='store_true')
+    parser.add_argument('--gnome-worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not args.gnome_worker and gnome_unattended(Gio.bus_get_sync(Gio.BusType.SESSION, None)):
+        return supervise_gnome(['/usr/bin/python3', str(Path(__file__).resolve()), '--gnome-worker', *sys.argv[1:]])
     capture = Capture(args.control, args.state_dir, args.phone_display, args.extended_display)
     threading.Thread(target=capture.read_controls, name='unity-screen-control', daemon=True).start()
     try:

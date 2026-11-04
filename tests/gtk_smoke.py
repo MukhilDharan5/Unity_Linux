@@ -58,9 +58,9 @@ class TestApp(module.App):
 app = TestApp()
 failures = []
 win = None
-cases = [('calls', 1140, 820, False), ('calls', 420, 740, False), ('overview', 1480, 900, False), ('notifications', 1140, 820, False),
-         ('messages', 1140, 820, False), ('media', 1140, 820, False), ('photos', 1140, 820, False),
-         ('messages', 420, 740, False), ('media', 420, 740, False),
+cases = [ ('overview', 1480, 900, False), ('notifications', 1140, 820, False),
+         ('media', 1140, 820, False), ('photos', 1140, 820, False),
+         ('media', 420, 740, False),
          ('photos', 420, 740, False), ('notifications', 420, 740, False), ('remote', 420, 740, False), ('remote', 1140, 820, False), ('photos', 1140, 820, True),
          ('files', 1140, 820, False), ('files', 420, 740, False), ('overview', 420, 740, False)]
 index = 0
@@ -70,7 +70,8 @@ def capture():
     global index, snapshot_attempts
     try:
         name, width, height, dark = cases[index]
-        assert len(win.pages) == 11
+        assert len(win.pages) == 9
+        assert 'calls' not in win.pages
         assert win.sidebar_toolbar.get_top_bar_style() == Adw.ToolbarStyle.FLAT
         assert win.content_toolbar.get_top_bar_style() == Adw.ToolbarStyle.FLAT
         assert win.sidebar_header.is_ancestor(win.sidebar_toolbar)
@@ -78,12 +79,11 @@ def capture():
         assert win.ringer_combo.is_ancestor(win.stack.get_child_by_name('media'))
         assert win.hotspot_button.is_ancestor(win.stack.get_child_by_name('connectivity'))
         assert not win.ringer_combo.is_ancestor(win.stack.get_child_by_name('remote'))
-        assert win.pages['messages'].page_title == 'Messages'
+        assert 'messages' not in win.pages
+        assert not hasattr(win, 'sms_body')
+        assert not any(method == 'Execute' and args[0] == 'sms' for method, args in win.client.calls)
         assert win.pages['photos'].page_title == 'Photos'
-        assert win.call_output.is_ancestor(win.stack.get_child_by_name('calls'))
-        assert win.call_microphone.is_ancestor(win.stack.get_child_by_name('calls'))
         sp = Adw.LengthUnit.to_px(Adw.LengthUnit.SP, 1, Gtk.Settings.get_default())
-        assert win.message_split.get_collapsed() == (win.get_width() <= 1080 * sp), 'Conversation breakpoint'
         assert win.split.get_collapsed() == (win.get_width() <= 760 * sp), 'Main breakpoint'
         assert win.art_picture.get_paintable() is not None
         assert sum(1 for _ in win.photo_widgets.values()) == 8
@@ -122,7 +122,7 @@ def capture():
         try:
             # Sensitive views are cleared on disconnect, and previews use two bounded requests.
             win.render({})
-            assert not win.photo_items and not win.message_data
+            assert not win.photo_items and not hasattr(win, 'message_data')
             assert win.art_picture.get_paintable() is None
             assert not win.battery_power.get_visible()
             assert win.battery_power.get_label() == ''
@@ -142,10 +142,6 @@ def next_case():
         win.preview_queue = list(win.photo_items)
         win.pump_previews()
         assert win.preview_inflight == 2
-    if name == 'messages':
-        win.selected_address = '+1 555 0100'
-        win.render_conversation()
-        win.message_split.set_show_content(True)
     win.present()
     GLib.timeout_add(700, capture)
     return False
@@ -185,7 +181,7 @@ def activated(application):
     win.render_audio_route({})
     assert not win.audio_route.get_active() and not win.audio_route.get_sensitive()
     win.authorized = True
-    win.messages_loaded = win.photos_loaded = True
+    win.photos_loaded = True
     win.render_battery({'level': 50, 'charging': False})
     assert win.battery_power.get_label() == 'Power draw unavailable'
     win.render_battery({'level': 50, 'charging': True, 'status': 'charging', 'power_w': -4.,
@@ -212,19 +208,9 @@ def activated(application):
     assert win.connection_value.get_label() == 'LAN + Bluetooth connected'
     assert 'automatically in both directions' in win.clip_status.get_subtitle()
     assert win.clip_receive.get_label() == 'Shared text · தமிழ்'
-    assert win.call_phone_button.get_visible() and win.call_uses_hfp
-    assert win.call_audio_active and win.call_audio_muted
-    assert win.call_audio_button.get_label() == 'Stop computer audio'
-    assert win.call_audio_mute.get_label() == 'Unmute microphone'
-    assert win.call_audio_row.get_title() == 'Waiting for call audio'
-    assert win.call_audio_selection['microphone'] == 'laptop_microphone'
     # Rebuilding selector models must never submit a routing operation.
     assert not any(method == 'Execute' and args[:2] == ('call_control', 'audio_select') for method,args in win.client.calls)
     assert win.battery_power.get_label() == 'Power draw · 1.90 W'
-    win.show_messages({'messages': [
-        {'id': '1', 'address': '+1 555 0100', 'body': 'Are we still meeting this afternoon?', 'direction': 'incoming', 'timestamp': 1791800100000},
-        {'id': '2', 'address': '+1 555 0100', 'body': 'Yes! I’ll be there at four.', 'direction': 'outgoing', 'timestamp': 1791800300000},
-        {'id': '3', 'address': 'Service updates', 'body': 'Your appointment has been confirmed.\nநன்றி!', 'timestamp': 1791700000000}]})
     # An unrelated notification must not replace the card containing a reply draft.
     card = win.notification_cards['one'][1]
     notifications = dict(win.last_notifications)
@@ -260,7 +246,7 @@ def activated(application):
     win.screen_control_switch.set_active(False)
     assert not win.screen_blank_switch.get_sensitive()
     win.screen_control_switch.set_active(True)
-    win.start_screen('phone')
+    win.start_legacy_phone_screen()
     assert win.screen_viewer is not None
     frame_deadline = time.monotonic() + 5
     def check_viewer():

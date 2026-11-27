@@ -12,11 +12,14 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+
+from phone_app_launcher import PhoneAppLauncher, app_name
 
 VERSION = '5.0.1'
 SERVER_SHA256 = '764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536'
@@ -35,6 +38,12 @@ def server_request(args):
         raise ValueError('Expected video/control forward tunnel')
     if options.get('control', 'true') != os.environ['UNITY_SCRCPY_CONTROL']:
         raise ValueError('Unexpected scrcpy control mode')
+    expected_display = ('1920x1080/160' if os.environ.get('UNITY_SCRCPY_DESKTOP') == 'true' else
+                        ('960x1280/160' if os.environ.get('UNITY_SCRCPY_RESIZABLE') == 'true' else '1080x1920/420') if os.environ.get('UNITY_SCRCPY_APP') else None)
+    if options.get('new_display') != expected_display:
+        raise ValueError('Unexpected scrcpy display mode')
+    if options.get('flex_display', 'false') != os.environ.get('UNITY_SCRCPY_RESIZABLE', 'false'):
+        raise ValueError('Unexpected scrcpy resize mode')
     return {'type': 'start', 'version': VERSION, 'scid': scid}
 
 
@@ -66,6 +75,53 @@ def adb(args):
             pass
 
 
+def client_command(executable, serial, args):
+    virtual = bool(args.app or args.desktop)
+    command = [str(executable), '--serial=' + serial, '--no-audio',
+               '--force-adb-forward', '--tunnel-port=' + str(args.port), '--max-size=' + ('2560' if virtual else '1280'),
+               '--max-fps=30', '--video-bit-rate=4M', '--no-clipboard-autosync']
+    if virtual:
+        command += ['--new-display=' + ('1920x1080/160' if args.desktop else '960x1280/160' if args.resizable else '1080x1920/420'),
+                    '--no-power-on', '--keep-active', '--display-ime-policy=hide',
+                    '--window-title=Unity · ' + ('Samsung DeX' if args.desktop and args.desktop_mode == 'samsung_dex' else 'Phone desktop' if args.desktop else args.app)]
+        if not args.desktop: command.append('--no-vd-system-decorations')
+        if args.resizable: command.append('--flex-display')
+        if args.app: command.append('--start-app=' + args.app)
+    else:
+        command += ['--no-cleanup', '--window-title=Unity · Phone screen']
+    if args.screen_off:
+        command.append('--turn-screen-off')
+    if not args.control:
+        command.append('--no-control')
+    return command
+
+
+def app_presentation(device, package, bundle, directory):
+    """Use phone-provided assets and a stable compositor identity for this app."""
+    launcher = PhoneAppLauncher(device, package)
+    name = None
+    try:
+        metadata = json.loads((launcher.cache / (package + '.json')).read_text())
+        candidate = metadata.get('name') if isinstance(metadata, dict) else None
+        if isinstance(candidate, str):
+            name = app_name(candidate, package)
+    except (OSError, ValueError):
+        pass
+    raw = launcher.cached_icon()
+    env = {'SDL_APP_ID': launcher.identity, 'SDL_VIDEO_X11_WMCLASS': launcher.identity}
+    if raw is not None:
+        icons = Path(directory) / 'icons'; icons.mkdir()
+        (icons / 'scrcpy.png').write_bytes(raw)
+        disconnected = bundle / 'disconnected.png'
+        if disconnected.is_file(): shutil.copyfile(disconnected, icons / 'disconnected.png')
+        env['SCRCPY_ICON_DIR'] = str(icons)
+    if raw is not None or launcher.desktop.is_file():
+        ctl = Path(__file__).resolve().with_name('unityctl')
+        if not ctl.is_file(): ctl = shutil.which('unityctl') or 'unityctl'
+        launcher.register(name, ctl, icon=raw)
+    return name or package, env
+
+
 def run(args):
     base = Path(__file__).resolve().parent
     bundle = base / 'scrcpy'
@@ -84,13 +140,18 @@ def run(args):
         broker.settimeout(1)
         env = dict(os.environ, ADB=str(Path(__file__).resolve()), SCRCPY_SERVER_PATH=str(server),
                    UNITY_SCRCPY_ADB='1', UNITY_SCRCPY_BOOTSTRAP=endpoint,
-                   UNITY_SCRCPY_SERIAL='unity-' + args.device, UNITY_SCRCPY_CONTROL=str(args.control).lower())
-        command = [str(executable), '--serial=' + env['UNITY_SCRCPY_SERIAL'], '--no-audio',
-                   '--force-adb-forward', '--tunnel-port=' + str(args.port), '--max-size=1280',
-                   '--max-fps=30', '--video-bit-rate=4M', '--no-cleanup', '--no-clipboard-autosync',
-                   '--window-title=Unity · Phone screen']
-        if not args.control:
-            command.append('--no-control')
+                   UNITY_SCRCPY_SERIAL='unity-' + args.device, UNITY_SCRCPY_CONTROL=str(args.control).lower(),
+                   UNITY_SCRCPY_APP=args.app or '', UNITY_SCRCPY_DESKTOP=str(args.desktop).lower(),
+                   UNITY_SCRCPY_DESKTOP_MODE=args.desktop_mode,
+                   UNITY_SCRCPY_RESIZABLE=str(args.resizable).lower())
+        command = client_command(executable, env['UNITY_SCRCPY_SERIAL'], args)
+        if args.app:
+            try:
+                name, presentation = app_presentation(args.device, args.app, bundle, directory)
+                env.update(presentation)
+                command = [('--window-title=' + name) if value.startswith('--window-title=') else value for value in command]
+            except OSError as error:
+                print('Could not cache phone app presentation: ' + str(error), file=sys.stderr)
         process = subprocess.Popen(command, env=env, stdout=sys.stderr, stderr=sys.stderr, start_new_session=True)
         stopped = threading.Event()
 
@@ -106,7 +167,7 @@ def run(args):
 
         def lifeline():
             # Closing unityd's stdin pipe also stops the entire process group.
-            while sys.stdin.buffer.read(1):
+            while os.read(sys.stdin.fileno(), 1):
                 pass
             stop()
 
@@ -146,9 +207,22 @@ def main():
     parser.add_argument('--device', required=True)
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--control', action='store_true')
+    parser.add_argument('--app')
+    parser.add_argument('--screen-off', action='store_true')
+    parser.add_argument('--desktop', action='store_true')
+    parser.add_argument('--resizable', action='store_true')
+    parser.add_argument('--desktop-mode', choices=['android', 'samsung_dex'], default='android')
     args = parser.parse_args()
     if not re.fullmatch('[0-9a-f]{32}', args.device) or not 1 <= args.port <= 65535:
         parser.error('Invalid device or loopback port')
+    if args.app is not None and (len(args.app) > 255 or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*', args.app)):
+        parser.error('Invalid app package')
+    if args.desktop and args.app or args.resizable and not (args.app or args.desktop):
+        parser.error('Choose one virtual app or desktop for dynamic resizing')
+    if args.desktop_mode != 'android' and not args.desktop:
+        parser.error('Samsung DeX requires desktop mode')
+    if (args.app or args.desktop or args.screen_off) and not args.control:
+        parser.error('Apps and screen-off require control')
     return run(args)
 
 

@@ -1,4 +1,4 @@
-//! Bounded, streamed, hash-verified transfers into private quarantine. Never uses peer paths.
+//! Streamed, hash-verified transfers with bounded chunks into private quarantine. Never uses peer paths.
 use crate::text;
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -11,7 +11,6 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
-pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 struct Incoming {
     file: File,
     path: PathBuf,
@@ -61,9 +60,6 @@ impl Receiver {
                 let total = v["size"]
                     .as_u64()
                     .ok_or_else(|| anyhow::anyhow!("missing file size"))?;
-                if total > MAX_FILE {
-                    bail!("file exceeds 64 MiB limit")
-                };
                 let digest = text(v, "sha256", 64)?;
                 if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
                     bail!("invalid hash")
@@ -94,7 +90,7 @@ impl Receiver {
                     .get_mut(id)
                     .ok_or_else(|| anyhow::anyhow!("unknown transfer"))?;
                 let bytes = STANDARD.decode(text(v, "data", 65536)?)?;
-                if bytes.len() > 49152 || t.written + bytes.len() as u64 > t.total {
+                if bytes.len() > 49152 || bytes.len() as u64 > t.total.saturating_sub(t.written) {
                     bail!("invalid chunk size")
                 };
                 t.file.write_all(&bytes)?;
@@ -107,18 +103,22 @@ impl Receiver {
                     .remove(id)
                     .ok_or_else(|| anyhow::anyhow!("unknown transfer"))?;
                 let actual = format!("{:x}", t.hash.finalize());
-                if t.written != t.total || actual != t.digest {
-                    std::fs::remove_file(&t.path)?;
-                    bail!("transfer integrity failed")
-                };
-                t.file.sync_all()?;
-                let final_path = self.root.join(format!("{id}-{}", t.name));
-                if final_path.exists() {
-                    std::fs::remove_file(t.path)?;
-                    bail!("destination exists")
-                };
-                std::fs::rename(&t.path, &final_path)?;
-                return Ok(Some(final_path));
+                let result = (|| {
+                    if t.written != t.total || actual != t.digest {
+                        bail!("transfer integrity failed")
+                    }
+                    t.file.sync_all()?;
+                    let final_path = self.root.join(format!("{id}-{}", t.name));
+                    if final_path.exists() {
+                        bail!("destination exists")
+                    }
+                    std::fs::rename(&t.path, &final_path)?;
+                    Ok(Some(final_path))
+                })();
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&t.path);
+                }
+                return result;
             }
             "abort" => {
                 if let Some(t) = self.incoming.remove(id) {
@@ -185,6 +185,32 @@ mod tests {
             .unwrap();
         assert!(std::fs::read(path).unwrap().is_empty());
         drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn accepts_large_declarations_without_allocating_or_overflowing() {
+        let root =
+            std::env::temp_dir().join(format!("unity-large-transfer-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut receiver = Receiver::new(root.clone()).unwrap();
+        let id = "ab".repeat(16);
+        for size in [65 * 1024 * 1024, 6 * 1024 * 1024 * 1024, u64::MAX] {
+            receiver
+                .event(
+                    &json!({"phase":"begin","id":id,"name":"large.bin","size":size,
+                "sha256":format!("{:x}", Sha256::digest(b""))}),
+                )
+                .unwrap();
+            let partial = root.join(format!(".{id}.part"));
+            assert_eq!(std::fs::metadata(&partial).unwrap().len(), 0);
+            // Even the largest declared size cannot wrap a received-byte check.
+            receiver.incoming.get_mut(&id).unwrap().written = size - 1;
+            assert!(receiver
+                .event(&json!({"phase":"chunk","id":id,"data":STANDARD.encode(b"xx")}))
+                .is_err());
+            receiver.event(&json!({"phase":"abort","id":id})).unwrap();
+            assert!(!partial.exists());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

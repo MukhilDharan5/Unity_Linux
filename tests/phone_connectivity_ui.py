@@ -8,7 +8,7 @@ import sys
 import traceback
 import gi
 gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')
-from gi.repository import Gio, GLib, Gtk, Graphene
+from gi.repository import Adw, Gio, GLib, Gtk, Graphene
 
 root = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('unity', root / 'unity-gtk/unity.py')
@@ -30,11 +30,23 @@ class Client:
                                'result': {'state': 'trigger_sent', 'confirmed': False, 'reason': 'Trigger sent; execution is unconfirmed.'}}
             if done: done(op)
         elif method == 'GetState' and path in self.results and done: done(json.dumps(self.results[path]))
+        elif method == 'ControlPeripherals':
+            self.commands.append((method, args[0], json.loads(args[1])))
+            if done: done(json.dumps(win.laptop_peripherals))
 
 
 failures = []
 win = None
 capture_attempts = 0
+
+
+def descendants(widget, widget_type):
+    if isinstance(widget, widget_type):
+        yield widget
+    child = widget.get_first_child()
+    while child:
+        yield from descendants(child, widget_type)
+        child = child.get_next_sibling()
 
 
 class App(module.App):
@@ -50,7 +62,7 @@ class App(module.App):
             win.devices[win.path] = {'Connected': True, 'Name': 'Test Samsung phone'}; win.authorized = True
             win.capabilities = {f: {'status': 'available', 'reason': ''} for f in ['phone_connectivity', 'samsung_routines']}
             win.render_capabilities(); win.render_phone_connectivity(copy.deepcopy(state))
-            assert len(win.pages) == 11 and win.pages['connectivity'].page_title == 'Connectivity'
+            assert win.pages['connectivity'].page_title == 'Connectivity'
             assert win.phone_hotspot.get_active() and win.phone_hotspot.get_sensitive()
             assert len(win.phone_device_rows) == 2 and not win.client.commands, 'Reports never cause radio commands'
             win.phone_hotspot.set_active(False)
@@ -85,6 +97,40 @@ class App(module.App):
             win.devices[win.path]['Connected'] = False; win.render_capabilities()
             assert not win.phone_device_rows and not win.phone_hotspot.get_sensitive()
             win.devices[win.path]['Connected'] = True; win.render_capabilities(); win.render_phone_connectivity(copy.deepcopy(state))
+            win.capabilities['peripherals'] = {'status': 'available', 'reason': ''}
+            headset = {'id': '11' * 16, 'name': 'Headset', 'kind': 'audio', 'transport': 'bluetooth'}
+            win.laptop_peripherals = {'name': 'Test laptop', 'devices': [dict(headset, modes=['media', 'calls', 'off'], mode='media')]}
+            win.phone_peripherals = {'name': 'Test phone', 'devices': [headset]}
+            command_count = len(win.client.commands)
+            win.render_peripherals()
+            assert len(win.client.commands) == command_count
+            assert win.laptop_peripheral_box.get_first_child().get_title() == 'Laptop · Test laptop'
+            assert win.phone_peripheral_box.get_first_child().get_title() == 'Phone · Test phone'
+            mode, = descendants(win.laptop_peripheral_box, Adw.ComboRow)
+            assert mode.get_selected() == 0
+            mode.set_selected(1)
+            assert win.client.commands[-1] == ('ControlPeripherals', 'headset_mode', {'id': headset['id'], 'mode': 'calls'})
+            button = next(b for b in descendants(win.phone_peripheral_box, Gtk.Button) if b.get_label() == 'Open on phone')
+            button.emit('clicked')
+            assert win.client.commands[-1] == ('peripherals', 'headset_settings', {'id': headset['id']})
+            win.devices[win.path]['Connected'] = False
+            win.render({})
+            button.emit('clicked')
+            assert len(win.client.commands) == command_count + 2
+            assert not any(b.get_label() == 'Open on phone' for b in descendants(win.phone_peripheral_box, Gtk.Button))
+            win.devices[win.path]['Connected'] = True; win.render_capabilities(); win.render_phone_connectivity(copy.deepcopy(state))
+            win.capabilities['peripherals']['revision'] = 2
+            win.phone_peripherals = {'name': 'Test phone', 'control': True, 'devices': [
+                dict(headset, connected=True, paired=True, link_control=True, profiles={'media': True, 'calls': False})]}
+            win.render_peripherals()
+            audio, calls = descendants(win.phone_peripheral_box, Adw.SwitchRow)
+            assert audio.get_active() and not calls.get_active()
+            calls.set_active(True)
+            assert win.client.commands[-1] == ('peripherals', 'headset_profile',
+                {'id': headset['id'], 'profile': 'calls', 'enabled': True})
+            disconnect = next(b for b in descendants(win.phone_peripheral_box, Gtk.Button) if b.get_label() == 'Disconnect')
+            disconnect.emit('clicked')
+            assert win.client.commands[-1] == ('peripherals', 'bluetooth_disconnect', {'id': headset['id']})
             win.updating_dropdown = True; win.device_dropdown.set_model(Gtk.StringList.new(['Test Samsung phone']))
             win.device_dropdown.set_selected(0); win.updating_dropdown = False; win.banner.set_revealed(False)
             win.nav.select_row(win.pages['connectivity']); win.set_default_size(1140, 900); win.present()

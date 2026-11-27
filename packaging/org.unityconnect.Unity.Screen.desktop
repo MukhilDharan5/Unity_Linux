@@ -2,7 +2,7 @@
 Type=Application
 Name=Unity Screen Sharing
 Comment=Share the desktop with your paired Unity phone
-Exec=/usr/bin/python3 @LIBEXEC@/screen-capture.py
+Exec=/usr/bin/python3 @SCREEN_CAPTURE@
 Icon=org.unityconnect.Unity
 NoDisplay=true
 Categories=Network;

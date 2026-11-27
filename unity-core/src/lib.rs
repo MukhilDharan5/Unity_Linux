@@ -7,18 +7,25 @@ mod call_alerts;
 mod call_audio;
 mod call_hfp;
 mod clipboard;
+mod connection_sync;
+mod continuity;
 mod desktop;
 mod desktop_control;
 mod desktop_media;
 mod firefox;
 mod gallery;
+mod hotspot_prompt;
 mod lan;
+mod notification_content;
+pub mod peripherals;
 mod phone_alerts;
+mod phone_input;
 mod phone_media;
 mod receipts;
 mod scrcpy;
 mod screen_session;
 mod sound;
+mod virtual_input;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 pub use screen_session::ScreenFrame;
@@ -47,6 +54,7 @@ pub struct Device {
     pub capabilities: Vec<Capability>,
     pub state: BTreeMap<String, Value>,
     pub disabled: Vec<String>,
+    pub bluetooth_control: bool,
     pub last_error: String,
     #[serde(skip)]
     phone_artwork: BTreeMap<String, Value>,
@@ -76,8 +84,12 @@ struct Session {
     generation: String,
     started_at: u64,
     network_info: bool,
+    connection_info: bool,
+    connection_revision: u64,
+    peer_network: Value,
     biometric_auth: bool,
     tx: mpsc::Sender<Message>,
+    recovery_tx: mpsc::Sender<Message>,
     stop: watch::Sender<bool>,
 }
 #[derive(Default)]
@@ -97,6 +109,9 @@ impl Sessions {
         self.0
             .iter()
             .find(|s| s.generation == generation && !*s.stop.borrow())
+    }
+    fn link(&self, kind: Kind) -> Option<&Session> {
+        self.0.iter().find(|s| s.kind == kind && !*s.stop.borrow())
     }
     fn status(&self) -> Value {
         let label = |kind| {
@@ -125,6 +140,7 @@ struct PendingPair {
 struct State {
     call_phones: BTreeMap<String, String>,
     audio: Option<audio_session::AudioSession>,
+    inputs: HashMap<String, phone_input::Session>,
     screens: HashMap<String, screen_session::ScreenSession>,
     screen_frames: HashMap<String, ScreenFrame>,
     scrcpy: HashMap<String, scrcpy::Session>,
@@ -133,9 +149,12 @@ struct State {
     sessions: HashMap<String, Sessions>,
     pairs: HashMap<String, PendingPair>,
     operations: BTreeMap<String, Operation>,
+    gallery_views: HashMap<String, clipboard::TemporaryFile>,
     discovery_until: Option<Instant>,
 }
 pub struct Engine {
+    virtual_inputs: Arc<virtual_input::Backend>,
+    virtual_input_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     authentication: authentication::Broker,
     firefox: Arc<firefox::Backend>,
     state: Mutex<State>,
@@ -155,19 +174,47 @@ pub struct Engine {
     phone_media_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     phone_alerts: phone_alerts::Notifications,
     phone_alerts_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    continuity: continuity::Backend,
+    continuity_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    hotspot_prompt_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     bluetooth: Mutex<Value>,
-    pub identity: Identity,
+    identity: std::sync::RwLock<Identity>,
+    connection_metadata: Mutex<connection_sync::Metadata>,
     pub dir: PathBuf,
     pub changed: broadcast::Sender<String>,
     pub screen_changed: broadcast::Sender<(String, u64)>,
     request_limit: Arc<Semaphore>,
     pub port: u16,
     lan_ports: Mutex<Vec<u16>>,
-    limit: Arc<Semaphore>,
+    lan_limit: Arc<Semaphore>,
+    bluetooth_limit: Arc<Semaphore>,
 }
 impl Engine {
+    pub async fn notification_code_copy(&self) -> bool {
+        self.phone_alerts.auto_copy_code().await
+    }
+
+    pub async fn set_notification_code_copy(&self, enabled: bool) -> Result<()> {
+        self.phone_alerts.set_auto_copy_code(enabled).await?;
+        self.changed.send(String::new()).ok();
+        Ok(())
+    }
+
+    /// Called after acquiring the singleton daemon bus name and before accepting peers.
+    pub fn recover_gallery(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = self.dir.join("gallery-temporary");
+        if temporary.exists() {
+            std::fs::remove_dir_all(&temporary)?;
+        }
+        std::fs::create_dir_all(&temporary)?;
+        std::fs::set_permissions(temporary, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
     pub fn new(dir: PathBuf, port: u16) -> Result<Arc<Self>> {
         let identity = Identity::load_or_create(&dir)?;
+        let connection_metadata = connection_sync::Metadata::load(&dir)?;
         let trust = TrustStore::load(&dir)?;
         let call_phones = if dir.join("call-phones.json").exists() {
             serde_json::from_slice(&std::fs::read(dir.join("call-phones.json"))?)?
@@ -191,6 +238,7 @@ impl Engine {
                     state: BTreeMap::new(),
                     phone_artwork: BTreeMap::new(),
                     disabled: toggles.get(id).cloned().unwrap_or_default(),
+                    bluetooth_control: t.bluetooth_control,
                     last_error: String::new(),
                 },
             );
@@ -203,6 +251,8 @@ impl Engine {
             firefox: firefox::Backend::new(&dir, changed.clone())?,
             call_audio: Mutex::new(call_audio::Router::default()),
             call_hfp: Mutex::new(call_hfp::Backend::default()),
+            virtual_inputs: Arc::new(virtual_input::Backend::default()),
+            virtual_input_task: Mutex::new(None),
             call_hfp_task: Mutex::new(None),
             call_alerts_stop,
             call_alerts_task: Mutex::new(None),
@@ -215,8 +265,11 @@ impl Engine {
             desktop_media: desktop_media::Backend::default(),
             desktop_media_task: Mutex::new(None),
             phone_media_task: Mutex::new(None),
-            phone_alerts: phone_alerts::Notifications::new(),
+            phone_alerts: phone_alerts::Notifications::new(&dir),
             phone_alerts_task: Mutex::new(None),
+            continuity: continuity::Backend::new(),
+            continuity_task: Mutex::new(None),
+            hotspot_prompt_task: Mutex::new(None),
             state: Mutex::new(State {
                 call_phones,
                 trust,
@@ -224,14 +277,16 @@ impl Engine {
                 ..Default::default()
             }),
             bluetooth: Mutex::new(json!({"status":"starting","adapters":[]})),
-            identity,
+            identity: std::sync::RwLock::new(identity),
+            connection_metadata: Mutex::new(connection_metadata),
             dir,
             changed,
             screen_changed,
             request_limit: Arc::new(Semaphore::new(4)),
             port,
             lan_ports: Mutex::new(vec![port]),
-            limit: Arc::new(Semaphore::new(16)),
+            lan_limit: Arc::new(Semaphore::new(16)),
+            bluetooth_limit: Arc::new(Semaphore::new(16)),
         }))
     }
     pub async fn shutdown_calls(&self) {
@@ -277,6 +332,16 @@ impl Engine {
         self.stop_call_audio("").await;
         if let Some(mut task) = self.phone_alerts_task.lock().await.take() {
             if timeout(Duration::from_secs(5), &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+        if let Some(mut task) = self.continuity_task.lock().await.take() {
+            if timeout(Duration::from_secs(4), &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+        if let Some(mut task) = self.hotspot_prompt_task.lock().await.take() {
+            if timeout(Duration::from_secs(4), &mut task).await.is_err() {
                 task.abort();
             }
         }
@@ -656,6 +721,7 @@ impl Engine {
         audio_session::cancel_device(&s, id);
         screen_session::cancel_device(&mut s, id);
         scrcpy::cancel_device(&s, id);
+        phone_input::cancel_device(&s, id);
         if let Some(sess) = s.sessions.remove(id) {
             for link in sess.0 {
                 link.stop.send(true).ok();
@@ -672,6 +738,7 @@ impl Engine {
         audio_session::cancel_device(&s, id);
         screen_session::cancel_device(&mut s, id);
         scrcpy::cancel_device(&s, id);
+        phone_input::cancel_device(&s, id);
         let session = s
             .sessions
             .get(id)
@@ -679,6 +746,24 @@ impl Engine {
         for link in &session.0 {
             link.stop.send(true).ok();
         }
+        Ok(())
+    }
+    pub async fn set_bluetooth_control(&self, id: &str, enabled: bool) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let mut trust = state.trust.clone();
+        trust
+            .devices
+            .get_mut(id)
+            .context("Unknown paired phone")?
+            .bluetooth_control = enabled;
+        trust.save(&self.dir)?;
+        state.trust = trust;
+        state
+            .devices
+            .get_mut(id)
+            .context("Unknown paired phone")?
+            .bluetooth_control = enabled;
+        self.changed.send(id.into()).ok();
         Ok(())
     }
     pub async fn set_enabled(&self, id: &str, feature: &str, enabled: bool) -> Result<()> {
@@ -707,8 +792,14 @@ impl Engine {
                 d.state.remove("desktop_sound");
             }
         }
+        if matches!(feature, "photos" | "files") && !enabled {
+            release_device_gallery(&mut s, id, None);
+        }
         if feature == "audio" && !enabled {
             audio_session::cancel_device(&s, id);
+        }
+        if matches!(feature, "camera" | "microphone") && !enabled {
+            phone_input::cancel_feature(&s, id, feature);
         }
         if feature == "screen" && !enabled {
             screen_session::cancel_device(&mut s, id);
@@ -716,11 +807,24 @@ impl Engine {
         if feature == "scrcpy" && !enabled {
             scrcpy::cancel_device(&s, id);
         }
+        if feature == "apps" && !enabled {
+            scrcpy::cancel_apps(&s, id);
+        }
         if let Some(session) = s.sessions.get(id).filter(|_| {
             s.devices.get(id).is_some_and(|d| {
-                d.capabilities
-                    .iter()
-                    .any(|c| matches!(c.id.as_str(), "lock" | "scrcpy" | "desktop_media" | "sound"))
+                d.capabilities.iter().any(|c| {
+                    matches!(
+                        c.id.as_str(),
+                        "lock"
+                            | "scrcpy"
+                            | "desktop_media"
+                            | "sound"
+                            | "peripherals"
+                            | "continuity"
+                            | "camera"
+                            | "microphone"
+                    )
+                })
             })
         }) {
             for link in &session.0 {
@@ -781,10 +885,19 @@ impl Engine {
         if o.owner != owner {
             bail!("operation belongs to another client")
         };
+        if o.feature == "photos" && matches!(o.action.as_str(), "open" | "metadata") {
+            o.result = Value::Null;
+        }
+        let shell_session = (o.status == "running" && o.feature == "shell")
+            .then(|| (o.device.clone(), o.generation.clone()));
         if o.status == "running" {
             o.status = "cancelled".into();
             o.error =
                 "Cancelled locally; remote actions already dispatched may have occurred".into();
+        }
+        s.gallery_views.remove(id);
+        for input in s.inputs.values().filter(|input| input.operation == id) {
+            input.stop.send(true).ok();
         }
         for screen in s.scrcpy.values().filter(|screen| screen.operation == id) {
             screen.stop.send(true).ok();
@@ -804,7 +917,45 @@ impl Engine {
             s.screen_frames.remove(&device);
         }
         self.changed.send(format!("operation:{id}")).ok();
+        let shell_sender = shell_session.and_then(|(device, generation)| {
+            s.sessions
+                .get(&device)
+                .and_then(|links| links.generation(&generation))
+                .map(|session| session.tx.clone())
+        });
+        drop(s);
+        if let Some(tx) = shell_sender {
+            let _ = timeout(
+                Duration::from_secs(3),
+                tx.send(Message::Command {
+                    id: Uuid::new_v4().simple().to_string(),
+                    feature: "shell".into(),
+                    action: "cancel".into(),
+                    data: json!({"request_id": id}),
+                }),
+            )
+            .await;
+        }
         Ok(())
+    }
+    /// Release disposable originals and metadata when a bus client exits or loses access.
+    pub async fn release_gallery_owner(&self, owner: &str) {
+        let mut state = self.state.lock().await;
+        let ids: Vec<_> = state
+            .operations
+            .values()
+            .filter(|o| o.owner == owner && o.feature == "photos")
+            .map(|o| o.id.clone())
+            .collect();
+        for id in ids {
+            state.gallery_views.remove(&id);
+            if let Some(op) = state.operations.get_mut(&id) {
+                op.result = Value::Null;
+                if op.status == "running" {
+                    op.status = "cancelled".into();
+                }
+            }
+        }
     }
     pub async fn execute(
         self: &Arc<Self>,
@@ -813,6 +964,18 @@ impl Engine {
         action: &str,
         data: Value,
         owner: &str,
+    ) -> Result<String> {
+        self.execute_routed(device, feature, action, data, owner, None)
+            .await
+    }
+    async fn execute_routed(
+        self: &Arc<Self>,
+        device: &str,
+        feature: &str,
+        action: &str,
+        data: Value,
+        owner: &str,
+        required_transport: Option<Kind>,
     ) -> Result<String> {
         let plugin =
             unity_plugins::plugin(feature).ok_or_else(|| anyhow::anyhow!("unknown feature"))?;
@@ -826,7 +989,7 @@ impl Engine {
             bail!("device disconnected")
         };
         if feature == "photos"
-            && matches!(action, "get" | "copy")
+            && matches!(action, "get" | "copy" | "open")
             && d.disabled.iter().any(|f| f == "files")
         {
             bail!("Enable file transfers to download gallery items")
@@ -872,8 +1035,10 @@ impl Engine {
             .audio
             .iter()
             .map(|a| a.operation.clone())
+            .chain(s.inputs.values().map(|input| input.operation.clone()))
             .chain(s.screens.values().map(|screen| screen.operation.clone()))
             .chain(s.scrcpy.values().map(|screen| screen.operation.clone()))
+            .chain(s.gallery_views.keys().cloned())
             .collect();
         let expired: Vec<_> = s
             .operations
@@ -909,12 +1074,22 @@ impl Engine {
                 bail!("operation limit reached; finish running work or read pending results before retrying")
             }
         }
-        let session = if feature == "audio" {
-            audio_session::select_session(&s, device, &data)?
-        } else {
+        let session = if let Some(kind) = required_transport {
             s.sessions
                 .get(device)
-                .and_then(|links| links.select(unity_transport::workload(feature)))
+                .and_then(|links| links.link(kind))
+                .context("Required transport disconnected")?
+        } else if feature == "audio" {
+            audio_session::select_session(&s, device, &data)?
+        } else {
+            let workload = if feature == "peripherals" && action != "refresh" {
+                Workload::Bulk
+            } else {
+                unity_transport::workload(feature)
+            };
+            s.sessions
+                .get(device)
+                .and_then(|links| links.select(workload))
                 .context("device disconnected")?
         };
         let tx = session.tx.clone();
@@ -922,6 +1097,13 @@ impl Engine {
         let generation = session.generation.clone();
         let media_generation = generation.clone();
         let id = Uuid::new_v4().simple().to_string();
+        let input_work = if matches!(feature, "camera" | "microphone") {
+            Some(phone_input::prepare(
+                &mut s, device, feature, action, &data, &id,
+            )?)
+        } else {
+            None
+        };
         let audio_work = if feature == "audio" {
             Some(audio_session::prepare(&mut s, device, action, &data, &id)?)
         } else {
@@ -1022,6 +1204,10 @@ impl Engine {
                 }
                 return;
             }
+            if let Some(work) = input_work {
+                engine.run_input(&op, &tx, work).await;
+                return;
+            }
             if let Some(work) = audio_work {
                 engine.run_audio_operation(&op, &tx, work).await;
                 return;
@@ -1034,6 +1220,11 @@ impl Engine {
                 engine.run_screen_operation(&op, &tx, work).await;
                 return;
             }
+            let remote_timeout = if f == "shell" {
+                data["timeout"].as_u64().unwrap_or(60) + 10
+            } else {
+                60
+            };
             let send_result = if f == "files" && a == "send" {
                 engine.send_file(&op, &tx, &data, transport_kind).await
             } else {
@@ -1042,12 +1233,16 @@ impl Engine {
                     tx.send(Message::Command {
                         id: op.clone(),
                         feature: f.clone(),
-                        action: if f == "photos" && a == "copy" {
+                        action: if f == "photos" && matches!(a.as_str(), "copy" | "open") {
                             "get".to_owned()
                         } else {
                             a.clone()
                         },
-                        data: if f == "photos" && matches!(a.as_str(), "get" | "copy") {
+                        data: if f == "shell" {
+                            let mut payload = data;
+                            payload["request_id"] = json!(op);
+                            payload
+                        } else if f == "photos" && matches!(a.as_str(), "get" | "copy" | "open") {
                             let mut payload = data;
                             payload["transfer_id"] = json!(op);
                             payload
@@ -1064,7 +1259,16 @@ impl Engine {
                 engine.finish(&op, false, Value::Null, e.to_string()).await;
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            // Transfers have no total-duration deadline: a large original may
+            // take arbitrarily long. Transport loss, failures and explicit
+            // cancellation still complete the owned operation.
+            if matches!(
+                (f.as_str(), a.as_str()),
+                ("files", "send") | ("photos", "get" | "copy" | "open") | ("browsing", "get")
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(remote_timeout)).await;
             let running = engine
                 .state
                 .lock()
@@ -1096,8 +1300,8 @@ impl Engine {
                 .custom_flags(libc_flag_nofollow())
                 .open(&path)?;
             let md = file.metadata()?;
-            if !md.is_file() || md.len() > unity_plugins::transfer::MAX_FILE {
-                bail!("source must be a regular file of at most 64 MiB")
+            if !md.is_file() {
+                bail!("source must be a regular file")
             };
             let name = path
                 .file_name()
@@ -1159,7 +1363,10 @@ impl Engine {
             sent += n as u64;
             let mut changed = false;
             if let Some(o) = self.state.lock().await.operations.get_mut(id) {
-                let progress = (sent * 100).checked_div(total).unwrap_or(100);
+                let progress = ((sent as u128 * 100)
+                    .checked_div(total as u128)
+                    .unwrap_or(100)
+                    .min(100)) as u64;
                 changed = progress != o.progress;
                 o.progress = progress;
             }
@@ -1185,6 +1392,12 @@ impl Engine {
     }
     pub async fn serve(self: Arc<Self>, bind: &str) -> Result<()> {
         self.recover_display().await;
+        self.virtual_inputs.initialize().await;
+        let virtual_inputs = self.virtual_inputs.clone();
+        let virtual_input_stop = self.call_alerts_stop.subscribe();
+        *self.virtual_input_task.lock().await = Some(tokio::spawn(async move {
+            virtual_inputs.run(virtual_input_stop).await;
+        }));
         if let Err(error) = self.call_audio.lock().await.recover(&self.dir).await {
             tracing::warn!(%error, "Call audio recovery pending");
         }
@@ -1241,6 +1454,24 @@ impl Engine {
                 .await
             {
                 tracing::warn!(%error, "Phone desktop alerts unavailable");
+            }
+        }));
+        let continuity_engine = self.clone();
+        let continuity_stop = self.call_alerts_stop.subscribe();
+        *self.continuity_task.lock().await = Some(tokio::spawn(async move {
+            if let Err(error) = continuity_engine
+                .continuity
+                .run(continuity_engine.clone(), continuity_stop)
+                .await
+            {
+                tracing::debug!(%error, "App continuity alerts unavailable");
+            }
+        }));
+        let hotspot_engine = self.clone();
+        let hotspot_stop = self.call_alerts_stop.subscribe();
+        *self.hotspot_prompt_task.lock().await = Some(tokio::spawn(async move {
+            if let Err(error) = hotspot_prompt::run(hotspot_engine, hotspot_stop).await {
+                tracing::debug!(%error, "Hotspot suggestions unavailable");
             }
         }));
         let call_engine = self.clone();
@@ -1303,7 +1534,7 @@ impl Engine {
                         },
                         incoming = listener.accept() => {
                             let incoming = incoming?;
-                            let Ok(permit) = self.limit.clone().try_acquire_owned() else { continue };
+                            let Ok(permit) = self.bluetooth_limit.clone().try_acquire_owned() else { continue };
                             let engine = self.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
@@ -1331,7 +1562,7 @@ impl Engine {
         local_ip: Option<std::net::IpAddr>,
     ) -> Result<()> {
         use unity_transport::bluetooth::Channel;
-        let acceptor = tokio_rustls_acceptor(self.identity.server_config()?);
+        let acceptor = tokio_rustls_acceptor(self.identity().server_config()?);
         let mut tls = timeout(Duration::from_secs(20), acceptor.accept(socket)).await??;
         let hello = timeout(
             Duration::from_secs(10),
@@ -1339,6 +1570,15 @@ impl Engine {
         )
         .await??;
         match hello {
+            Message::InputHello {
+                version,
+                device_id,
+                feature,
+                token,
+            } if channel.is_none() => {
+                self.accept_input(version, &device_id, &feature, &token, kind, tls)
+                    .await
+            }
             Message::ScrcpyHello {
                 version,
                 device_id,
@@ -1390,6 +1630,7 @@ impl Engine {
             name,
             capabilities,
             network_info,
+            connection_info,
         } = hello
         else {
             bail!("expected hello")
@@ -1431,15 +1672,19 @@ impl Engine {
                 (rx, name.clone())
             };
             self.changed.send(String::new()).ok();
-            t.send(&Message::PairPending {
-                device_id: id.clone(),
-            })
-            .await?;
-            let approved = timeout(Duration::from_secs(90), rx).await;
-            self.state.lock().await.pairs.remove(&id);
-            if !matches!(approved, Ok(Ok(true))) {
-                bail!("pairing rejected or expired")
+            let approved = async {
+                t.send(&Message::PairPending {
+                    device_id: id.clone(),
+                })
+                .await?;
+                if !matches!(timeout(Duration::from_secs(90), rx).await, Ok(Ok(true))) {
+                    bail!("pairing rejected or expired")
+                }
+                Ok::<_, anyhow::Error>(())
             }
+            .await;
+            self.state.lock().await.pairs.remove(&id);
+            approved?;
             let secret = hex::encode(unity_security::random_bytes());
             {
                 let mut s = self.state.lock().await;
@@ -1449,6 +1694,7 @@ impl Engine {
                     Trust {
                         name: name_copy.clone(),
                         secret: secret.clone(),
+                        bluetooth_control: false,
                     },
                 );
                 trust.save(&self.dir)?;
@@ -1463,6 +1709,7 @@ impl Engine {
                         state: BTreeMap::new(),
                         phone_artwork: BTreeMap::new(),
                         disabled: vec![],
+                        bluetooth_control: false,
                         last_error: String::new(),
                     },
                 );
@@ -1472,6 +1719,7 @@ impl Engine {
             return Ok(());
         }
         let (tx, mut rx) = mpsc::channel(16);
+        let (recovery_tx, mut recovery_rx) = mpsc::channel(4);
         let (stop, mut cancel) = watch::channel(false);
         let generation = Uuid::new_v4().to_string();
         {
@@ -1497,6 +1745,9 @@ impl Engine {
                 kind,
                 local_ip,
                 network_info,
+                connection_info,
+                connection_revision: 0,
+                peer_network: Value::Null,
                 biometric_auth: capabilities
                     .iter()
                     .any(|c| c.id == "authentication" && c.status == Availability::Available),
@@ -1506,6 +1757,7 @@ impl Engine {
                     .unwrap_or_default()
                     .as_millis() as u64,
                 tx,
+                recovery_tx,
                 stop,
             });
             let transport = links.status();
@@ -1524,22 +1776,38 @@ impl Engine {
         tracing::info!(device=%id,transport=?t.kind(),"Authenticated device connected");
         let result=async {
  t.send(&Message::Ready).await?;
- if capabilities.iter().any(|c| matches!(c.id.as_str(),"lock"|"desktop_media"|"sound")) { let s=self.state.lock().await; t.send(&Message::Capabilities { capabilities: desktop_control::capabilities(&s.devices[&id].disabled) }).await?; }
- if network_info && self.state.lock().await.devices.get(&id).is_some_and(|d| !d.disabled.iter().any(|f| f=="connectivity")) {
+ if capabilities.iter().any(|c| matches!(c.id.as_str(),"lock"|"desktop_media"|"sound"|"peripherals"|"continuity"|"camera"|"microphone")) {
+ let disabled=self.device(&id).await?.disabled;
+ t.send(&Message::Capabilities { capabilities: desktop_control::capabilities(&disabled) }).await?;
+ }
+ if connection_info {
+ match self.connection_snapshot().await {
+ Ok(data)=>t.send(&Message::Event {feature:connection_sync::FEATURE.into(),data}).await?,
+ Err(error)=>tracing::warn!(%error,"Connection metadata is unavailable; keeping the trusted session and retrying"),
+ }
+ }
+ if network_info && !connection_info && self.state.lock().await.devices.get(&id).is_some_and(|d| !d.disabled.iter().any(|f| f=="connectivity")) {
  t.send(&Message::Event {feature:"connectivity".into(),data:self.network_info().await}).await?;
  }
  let mut heartbeat=interval(Duration::from_secs(30));heartbeat.tick().await;
- let mut last_seen=Instant::now();let mut invalid_events=0u8;let mut gallery=gallery::Downloads::new(self.dir.join("clipboard-files"))?;let mut files=unity_plugins::transfer::Receiver::new(self.dir.join("received"))?;let mut gallery_files=HashMap::<String,PathBuf>::new();
- loop{tokio::select!{
+ let mut last_seen=Instant::now();let mut invalid_events=0u8;let mut gallery=gallery::Downloads::new(self.dir.join("clipboard-files"))?;let mut views=gallery::Downloads::new(self.dir.join("gallery-temporary"))?;let mut files=unity_plugins::transfer::Receiver::new(self.dir.join("received"))?;let mut gallery_files=HashMap::<String,PathBuf>::new();
+ loop{
+ if *cancel.borrow(){bail!("session cancelled")}
+ if let Ok(message)=recovery_rx.try_recv(){t.send(&message).await?;continue;}
+ tokio::select!{
  _=cancel.changed()=>{bail!("session cancelled")},
- _=heartbeat.tick()=>{gallery.prune();if last_seen.elapsed()>Duration::from_secs(90){bail!("peer heartbeat timed out")};timeout(Duration::from_secs(10),t.send(&Message::Ping)).await??;},
- outbound=rx.recv()=>{let Some(m)=outbound else{break};timeout(Duration::from_secs(10),t.send(&m)).await??;},
+ _=heartbeat.tick()=>{gallery.prune();views.prune();if last_seen.elapsed()>Duration::from_secs(90){bail!("peer heartbeat timed out")};t.send(&Message::Ping).await?;},
+ Some(message)=recovery_rx.recv()=>{t.send(&message).await?;},
+ outbound=rx.recv()=>{let Some(m)=outbound else{break};t.send(&m).await?;},
  incoming=t.receive()=>{let message=incoming?;last_seen=Instant::now();if self.state.lock().await.sessions.get(&id).and_then(|links| links.generation(&generation)).is_none(){bail!("session replaced")};match message{
  Message::AuthResponse{id:request,signature}=>{self.authentication_response(&id,&generation,&request,signature).await;},
  Message::Ping=>{t.send(&Message::Pong).await?},Message::Pong=>{},
  Message::Capabilities{capabilities}=>{unity_protocol::validate_hello(1,&id,"device",&capabilities)?;let mut s=self.state.lock().await;if let Some(link)=s.sessions.get_mut(&id).and_then(|links|links.0.iter_mut().find(|l|l.generation==generation)){link.biometric_auth=capabilities.iter().any(|c|c.id=="authentication" && c.status==Availability::Available);}
-if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities(&capabilities);let allowed:Vec<_>=d.capabilities.iter().filter(|c|c.status==Availability::Available).map(|c|c.id.clone()).collect();d.state.retain(|f,_|f == "transport" || (f == "desktop_sound" && allowed.iter().any(|a| a=="sound")) || (f == "call_audio" && allowed.iter().any(|a| a=="call_control")) || allowed.contains(f));if !allowed.iter().any(|f| f=="audio"){audio_session::cancel_device(&s,&id);}
+if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities(&capabilities);let allowed:Vec<_>=d.capabilities.iter().filter(|c|c.status==Availability::Available || matches!(c.id.as_str(),"camera"|"microphone") && unity_plugins::command_available(c)).map(|c|c.id.clone()).collect();d.state.retain(|f,_|f == "transport" || (f == "desktop_sound" && allowed.iter().any(|a| a=="sound")) || (f == "call_audio" && allowed.iter().any(|a| a=="call_control")) || allowed.contains(f));if !allowed.iter().any(|f| f=="photos") || !allowed.iter().any(|f| f=="files") {release_device_gallery(&mut s,&id,None);}
+ if !allowed.iter().any(|f| f=="audio"){audio_session::cancel_device(&s,&id);}
+ for feature in ["camera", "microphone"] { if !allowed.iter().any(|f| f==feature) {phone_input::cancel_feature(&s,&id,feature);} }
  if !allowed.iter().any(|f| f=="screen"){screen_session::cancel_device(&mut s,&id);}
+ if !allowed.iter().any(|f| f=="apps"){scrcpy::cancel_apps(&s,&id);}
  if !allowed.iter().any(|f| f=="scrcpy"){scrcpy::cancel_device(&s,&id);}}drop(s);if !self.device(&id).await?.capabilities.iter().any(|c| c.id=="call_control" && c.status==Availability::Available) { self.stop_call_audio(&id).await; }self.changed.send(id.clone()).ok();},
  Message::Request { id: request_id, feature, action, data } => {
  if let Ok(permit) = self.request_limit.clone().try_acquire_owned() {
@@ -1548,6 +1816,10 @@ if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities
  } else { t.send(&Message::Result { id:request_id,ok:false,data:Value::Null,error:"Too many desktop requests".into() }).await?; }
  },
  Message::Event{feature,mut data}=>{
+ if feature==connection_sync::FEATURE {
+ if let Err(error)=self.receive_connection_update(&id,&generation,data).await {tracing::debug!(transport=?t.kind(),%error,"Connection update deferred or rejected; retaining the authenticated link");}
+ continue;
+ }
  // Laptop snapshots and foreign-origin media are display-only. Drop echoes
  // before cache/dispatch so they can never become phone-native sessions.
  if feature=="sound" && data["origin"]!="phone" || feature=="desktop_media" || feature=="media" && data.get("origin").is_some_and(|o| o!="phone") { continue; }
@@ -1557,6 +1829,7 @@ if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities
  if feature=="notifications" && data["app"]=="org.unityconnect.phone" { data=json!({"id":data["id"],"removed":true}); }
  let allowed={let s=self.state.lock().await;let d=s.devices.get(&id).context("revoked device")?;!d.disabled.contains(&feature)&&!(feature=="sound" && d.disabled.iter().any(|f|f=="media"))&&d.capabilities.iter().any(|c|c.id==feature&&c.status==Availability::Available)};
  if !allowed{continue};
+ if feature==unity_plugins::continuity::ID { self.continuity.received(&id,&generation,&data); continue; }
  if feature=="clipboard" { self.clipboard.received(&id,&generation,data["text"].as_str().unwrap()); }
  if feature=="media" && data["kind"]=="artwork" && self.state.lock().await.devices.get(&id).is_none_or(|d| d.disabled.iter().any(|f| f=="media_artwork")) {continue;}
  if feature=="call_control" && data["backend"]=="bluetooth_hfp" {
@@ -1580,7 +1853,14 @@ if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities
   else if data["route"]!="bluetooth" || user_changed { self.yield_call_audio(&id).await; }
  }
  if feature=="files" {
- let clipboard_request={let state=self.state.lock().await;state.operations.get(data["id"].as_str().unwrap_or("")).is_some_and(|o|o.device==id&&o.generation==generation&&o.feature=="photos"&&o.action=="copy"&&o.status=="running")};
+ {let state=self.state.lock().await;if let Some(operation)=state.operations.get(data["id"].as_str().unwrap_or("")) {
+  if operation.feature=="photos" && (operation.device!=id || operation.generation!=generation || !matches!(operation.action.as_str(),"get"|"copy"|"open")) {
+   bail!("Gallery transfer arrived outside its requesting operation and transport")
+  }
+ }}
+ let clipboard_request={let state=self.state.lock().await;state.operations.get(data["id"].as_str().unwrap_or("")).is_some_and(|o|o.device==id&&o.generation==generation&&o.feature=="photos"&&o.action=="copy")};
+ let view_request={let state=self.state.lock().await;state.operations.get(data["id"].as_str().unwrap_or("")).is_some_and(|o|o.device==id&&o.generation==generation&&o.feature=="photos"&&o.action=="open")};
+ if views.event(&data,view_request)?{continue;}
  if gallery.event(&data,clipboard_request)?{continue;}
  }
  let value=if feature=="files"{let chunk=data["phase"]=="chunk";let received=files.event(&data)?;if chunk{continue};if data["phase"]=="abort"{json!({"state":"cancelled","id":data["id"]})}else if let Some(mut path)=received{
@@ -1599,11 +1879,29 @@ if let Some(d)=s.devices.get_mut(&id){d.capabilities=unity_plugins::capabilities
  drop(s);self.changed.send(id.clone()).ok();
  },
  Message::Result{id:op,ok,data,error}=>{self.clipboard.result(&id,&generation,&op,ok);if error.len()>512||serde_json::to_vec(&data)?.len()>unity_protocol::MAX_TEXT{bail!("operation response too large")};if !ok && self.phone_audio_failed(&id,&generation,&op,&error).await {continue;}
-if !ok && self.scrcpy_failed(&id,&generation,&op,&error).await {self.finish(&op,false,data,error).await;continue;}let operation=self.state.lock().await.operations.get(&op).filter(|o|o.device==id&&o.generation==generation&&o.status=="running").cloned();if let Some(operation)=operation{
+if !ok && self.input_failed(&id,&generation,&op,&error).await {self.finish(&op,false,data,error).await;continue;}
+if !ok && self.scrcpy_failed(&id,&generation,&op,&error).await {self.finish(&op,false,data,error).await;continue;}let operation=self.state.lock().await.operations.get(&op).filter(|o|o.device==id&&o.generation==generation&&o.status=="running").cloned();if operation.is_none(){views.discard(&op);gallery.discard(&op);}
+if let Some(operation)=operation{
 if operation.feature=="photos" && operation.action=="get" && ok {
  let file=gallery_files.remove(&op).filter(|_|data["transfer_id"].as_str()==Some(op.as_str()));
  if let Some(path)=file {let mut data=data;data["received_path"]=json!(path);self.finish(&op,true,data,String::new()).await;}
  else {self.finish(&op,false,Value::Null,"Gallery download was not verified; update the phone companion and retry".into()).await;}
+ continue;
+}
+if operation.feature=="photos" && operation.action=="open" {
+ let file=views.take(&op).and_then(|file| {
+  if ok && data["transfer_id"].as_str()==Some(op.as_str()) {Ok(file)}
+  else {Err(anyhow::anyhow!("Gallery viewing transfer was not verified"))}
+ });
+ match file {
+  Ok(file)=>{let mut state=self.state.lock().await;
+   if state.operations.get(&op).is_some_and(|o|o.status=="running") {
+    let path=file.0.clone();state.gallery_views.insert(op.clone(),file);
+    drop(state);self.finish(&op,true,json!({"received_path":path,"temporary":true}),String::new()).await;
+   }
+  },
+  Err(failure)=>self.finish(&op,false,Value::Null,if ok {failure.to_string()} else {error}).await,
+ }
  continue;
 }
 if operation.feature=="photos" && operation.action=="copy" {
@@ -1617,7 +1915,8 @@ if operation.feature=="photos" && operation.action=="copy" {
  match result {Ok(value)=>engine.finish(&op,true,value,String::new()).await,Err(error)=>engine.finish(&op,false,Value::Null,error.to_string()).await}
  });continue;
 }
-if operation.feature=="scrcpy" {if !ok {scrcpy::cancel_device(&*self.state.lock().await,&id);self.finish(&op,false,data,error).await;}continue;}
+if matches!(operation.feature.as_str(),"camera"|"microphone") {continue;}
+if operation.feature=="scrcpy" {if !ok {scrcpy::cancel_operation(&*self.state.lock().await,&id,&op);self.finish(&op,false,data,error).await;}continue;}
 if operation.feature=="audio" || operation.feature=="screen" {if !ok {let mut state=self.state.lock().await; if operation.feature=="audio" {audio_session::cancel_device(&state,&id);}else{screen_session::cancel_device(&mut state,&id);}drop(state);self.finish(&op,false,data,error).await;}continue;}
 if ok{unity_plugins::previews::validate_result(&operation.feature,&operation.action,&data)?;if operation.feature=="call_control" { unity_plugins::call_control::validate_result(&operation.action,&data)?; }}self.finish(&op,ok,data,error).await}},
  _=>bail!("unexpected session message")
@@ -1675,15 +1974,40 @@ if ok{unity_plugins::previews::validate_result(&operation.feature,&operation.act
         result
     }
 }
+fn release_device_gallery(state: &mut State, device: &str, generation: Option<&str>) {
+    let ids: Vec<_> = state
+        .operations
+        .values()
+        .filter(|o| {
+            o.device == device
+                && o.feature == "photos"
+                && generation.is_none_or(|g| o.generation == g)
+        })
+        .map(|o| o.id.clone())
+        .collect();
+    for id in ids {
+        state.gallery_views.remove(&id);
+        if let Some(op) = state.operations.get_mut(&id) {
+            if matches!(op.action.as_str(), "open" | "metadata") {
+                op.result = Value::Null;
+            }
+            if op.status == "running" {
+                op.status = "cancelled".into();
+            }
+        }
+    }
+}
 fn retire_generation(
     state: &mut State,
     device: &str,
     generation: &str,
     changed: &broadcast::Sender<String>,
 ) {
+    release_device_gallery(state, device, Some(generation));
     audio_session::cancel_generation(state, device, generation);
     screen_session::cancel_generation(state, device, generation);
     scrcpy::cancel_generation(state, device, generation);
+    phone_input::cancel_generation(state, device, generation);
     for operation in state
         .operations
         .values_mut()

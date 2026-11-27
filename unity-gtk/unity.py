@@ -4,14 +4,21 @@ import base64
 import datetime
 import json
 import math
+import os
+import re
 from pathlib import Path
 import shutil
 import signal
 import stat
 import sys
+import shlex
 import time
-import weakref
 import gi
+
+source_helpers = Path(__file__).resolve().parents[1] / 'unity-screen'
+if source_helpers.is_dir():
+    sys.path.insert(0, str(source_helpers))
+from phone_app_launcher import PhoneAppLauncher, replace_file
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
@@ -19,88 +26,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk, Pango
 
 BUS = 'org.unityconnect'
 ROOT = '/org/unityconnect/Manager'
-MAX_FILE = 64 * 1024 * 1024
 
-
-class GalleryDragProvider(Gdk.ContentProvider):
-    """Materialize the verified original asynchronously before supplying a file URI."""
-    def __init__(self, window, key):
-        super().__init__()
-        self.window = weakref.ref(window)
-        self.key, self.device, self.generation = key, window.path, window.generation
-        self.payload, self.failure, self.waiters = None, None, []
-        self.deadline = time.monotonic() + 65
-        self.timer = GLib.timeout_add(200, self.check)
-        window.photo_status.set_label('Preparing the original file for dragging…')
-        window.execute('photos', 'get', {'id': key}, done=self.downloaded, quiet=True)
-
-    def do_ref_formats(self):
-        return Gdk.ContentFormats.new(['text/uri-list'])
-
-    def do_ref_storable_formats(self):
-        return self.do_ref_formats()
-
-    def valid(self):
-        window = self.window()
-        return bool(window and window.path == self.device and window.generation == self.generation
-                    and self.key in window.photo_items and window.enabled('photos') and window.enabled('files'))
-
-    def check(self):
-        if not self.valid():
-            self.finish(error='The phone connection or gallery permission changed.')
-        elif time.monotonic() >= self.deadline:
-            self.finish(error='The original file could not be downloaded in time. Try dragging it again.')
-        return self.payload is None and self.failure is None
-
-    def downloaded(self, result):
-        if self.payload is not None or self.failure is not None:
-            return
-        path = result.get('received_path') if result and self.valid() else None
-        try:
-            if not path or not Path(path).is_absolute() or not Path(path).is_file():
-                raise ValueError('Could not download the original file. Check the phone connection and try again.')
-            self.finish(payload=(Gio.File.new_for_path(path).get_uri() + '\r\n').encode('utf-8'))
-        except (OSError, ValueError) as error:
-            self.finish(error=str(error))
-
-    def finish(self, payload=None, error=None):
-        if self.payload is not None or self.failure is not None:
-            return
-        self.payload, self.failure = payload, error
-        if self.timer:
-            GLib.source_remove(self.timer); self.timer = None
-        window = self.window()
-        if window and window.path == self.device and window.generation == self.generation:
-            window.photo_status.set_label(error or 'Original file ready. Drop it to copy it into another app or folder.')
-        for task, stream, priority, cancellable in self.waiters:
-            self.write(task, stream, priority, cancellable)
-        self.waiters.clear()
-
-    def write(self, task, stream, priority, cancellable):
-        if task.return_error_if_cancelled():
-            return
-        if self.failure or not self.valid():
-            task.return_error(GLib.Error.new_literal(Gio.io_error_quark(), self.failure or 'Gallery access ended.', Gio.IOErrorEnum.FAILED))
-            return
-        def written(output, result):
-            try:
-                output.write_all_finish(result); task.return_boolean(True)
-            except GLib.Error as error:
-                task.return_error(error)
-        stream.write_all_async(self.payload, priority, cancellable, written)
-
-    def do_write_mime_type_async(self, mime, stream, priority, cancellable, callback, user_data):
-        task = Gio.Task.new(self, cancellable, callback, user_data)
-        task.set_priority(priority)
-        if mime != 'text/uri-list':
-            task.return_error(GLib.Error.new_literal(Gio.io_error_quark(), 'Unsupported drag format', Gio.IOErrorEnum.NOT_SUPPORTED))
-        elif self.payload is not None or self.failure is not None:
-            self.write(task, stream, priority, cancellable)
-        else:
-            self.waiters.append((task, stream, priority, cancellable))
-
-    def do_write_mime_type_finish(self, result):
-        return result.propagate_boolean()
 
 CSS = '''
 .unity-content { padding: 24px; }
@@ -109,15 +35,13 @@ CSS = '''
 .metric-card { padding: 16px; }
 .media-card { padding: 24px; }
 .artwork { border-radius: 12px; background: alpha(@window_fg_color, 0.06); }
-.photo-tile { padding: 0; border-radius: 12px; border: 1px solid alpha(@window_fg_color, 0.12); background: @card_bg_color; }
-.photo-tile:hover { border-color: alpha(@accent_bg_color, 0.8); }
-.photo-info { padding: 10px 12px; }
-.gallery flowboxchild { padding: 0; }
 .player-control { min-width: 40px; min-height: 40px; }
 .player-primary { min-width: 56px; min-height: 56px; border-radius: 50%; }
 .unity-sidebar row { margin: 2px 8px; border-radius: 10px; }
 .unity-sidebar row:selected { background: alpha(@accent_bg_color, 0.15); }
 .unity-sidebar row:selected image, .unity-sidebar row:selected label { color: @accent_color; }
+.app-grid flowboxchild { padding: 0; }
+.app-tile { padding: 18px 8px 14px; border-radius: 14px; }
 '''
 
 
@@ -182,13 +106,6 @@ def image_texture(image, media=False):
     except (ValueError, KeyError, GLib.Error):
         return None
 
-class ThumbnailPicture(Gtk.Picture):
-    """Thumbnail resolution must not dictate the gallery's column width."""
-    def do_measure(self, orientation, for_size):
-        if orientation == Gtk.Orientation.HORIZONTAL:
-            return (0, 0, -1, -1)
-        return (144, 144, -1, -1)
-
 class Client:
     def __init__(self, changed, error):
         self.changed, self.error = changed, error
@@ -236,7 +153,7 @@ class Client:
             except GLib.Error as e:
                 (failed or self.error)(e.message)
         self.bus.call(BUS, path, interface, method, GLib.Variant(signature, args), None,
-                      Gio.DBusCallFlags.NONE, 10000, None, finished)
+                      Gio.DBusCallFlags.NONE, 55000 if method == 'ControlPeripherals' else 10000, None, finished)
 
     def manager(self, method, signature='()', args=(), done=None):
         self.call(ROOT, 'org.unityconnect.Manager1', method, signature, args, done)
@@ -258,6 +175,9 @@ class Window(Adw.ApplicationWindow):
         self.firefox_updating = False
         self.firefox_signature = None
         self.firefox_status = {}
+        self.notification_code_copy = None
+        self.code_copy_pending = False
+        self.code_copy_revision = 0
         self.pending_refresh = self.authorized = self.requested_access = False
         self.access_check_pending = False
         self.bus_name = None
@@ -273,13 +193,9 @@ class Window(Adw.ApplicationWindow):
         self.last_notifications = None
         self.notification_cards = {}
         self.pending_seek = None
-        self.photos_loaded = False
         self.popup_only = False
         self.popup_device = None
         self.open_page = None
-        self.photo_items, self.photo_widgets, self.preview_queue = {}, {}, []
-        self.preview_inflight = 0
-        self.gallery_copy_supported = False
         self.cap_signature = None
         self.phone_connectivity_state = {}
         self.connectivity_updating = False
@@ -287,8 +203,25 @@ class Window(Adw.ApplicationWindow):
         self.bluetooth_commands_pending = set()
         self.phone_device_rows = {}
         self.connectivity_notice = ''
+        self.laptop_peripherals = None
+        self.phone_peripherals = {}
+        self.peripheral_signatures = {}
+        self.peripheral_poll = None
+        self.laptop_scan_pending = self.laptop_peripheral_pending = False
+        self.laptop_peripheral_revision = 0
+        self.phone_peripheral_pending = None
+        self.laptop_bluetooth_allowed = self.bluetooth_permission_updating = False
+        self.laptop_scan_error = ''
         self.desktop_preferences_updating = False
         self.ringer_state = {}
+        self.app_items, self.app_rows = [], []
+        self.app_context_menu = None
+        self.app_icon_queue, self.app_icon_cache = [], {}
+        self.app_icon_inflight = 0
+        self.app_icon_revision = 0
+        self.apps_loaded = self.apps_request = None
+        self.apps_notice = ''
+        self.desktop_modes = {}
         self.toasts = Adw.ToastOverlay()
         self.set_content(self.toasts)
         self.split = Adw.NavigationSplitView(min_sidebar_width=220, max_sidebar_width=260,
@@ -341,6 +274,7 @@ class Window(Adw.ApplicationWindow):
         self.add_breakpoint(bp)
         self.render({})
         self.client = client_factory(self.changed, self.error)
+        self.connect('map', lambda *_: self.load_visible())
         self.connect('close-request', self.close_main_window)
         app.update_desktop()
 
@@ -443,6 +377,10 @@ class Window(Adw.ApplicationWindow):
         self.find_state = {}
         self.find_button = self.button(quick, 'Find your phone', 'Ring', self.toggle_find_phone,
             'Ring for 30 seconds. Alarm volume is restored after ringing stops.')
+        self.desktop_quick = self.button(quick, 'Android desktop (scrcpy)', 'Open desktop', lambda *_: self.start_phone_desktop(),
+            'A separate phone desktop with an app launcher and resizable windows.')
+        self.samsung_desktop_quick = self.button(quick, 'Samsung DeX (experimental)', 'Open DeX', lambda *_: self.start_phone_desktop('samsung_dex'),
+            'Use Samsung’s own secondary-display launcher when available on the phone.')
         self.url_entry, self.url_button = self.entry_action(quick, 'Share a web address', 'send-to-symbolic',
             lambda *_: self.execute('urls', 'open', {'url': self.url_entry.get_text()}))
         self.clip_status = Adw.ActionRow(title='Automatic clipboard sync')
@@ -472,7 +410,7 @@ class Window(Adw.ApplicationWindow):
 
         files = self.page('files', 'Files', 'folder-symbolic')
         self.heading(files, 'Move files between devices', 'Drop files anywhere in Unity to select them, or choose files below.')
-        fg = self.group(files, 'Send to device', 'All file types are supported, up to 64 MiB per file.')
+        fg = self.group(files, 'Send to device', 'All file types are supported, with no fixed file-size limit.')
         self.file_button = self.button(fg, 'Select files', 'Choose files…', self.choose_file)
         self.pending_file_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.pending_file_list.add_css_class('boxed-list')
@@ -497,17 +435,64 @@ class Window(Adw.ApplicationWindow):
         self.browser.add_css_class('boxed-list')
         bg.add(self.browser)
 
-        photos = self.page('photos', 'Photos', 'image-x-generic-symbolic')
-        self.photos_button = icon_button('view-refresh-symbolic', 'Refresh photos', lambda *_: self.load_photos(True), 'flat')
-        self.heading(photos, 'Photos and videos', 'Thumbnails load first. Right-click an item to copy or download the original.', self.photos_button)
-        self.photo_status = label('Open Photos to load your gallery.', 'dim-label', wrap=True)
-        photos.append(self.photo_status)
-        self.photos = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
-            min_children_per_line=1, max_children_per_line=5, column_spacing=12, row_spacing=12)
-        self.photos.add_css_class('gallery')
-        photos.append(self.photos)
-        self.photos_empty = self.empty('Your gallery is waiting', 'Connect your phone and allow photo sharing.', 'image-x-generic-symbolic')
-        photos.append(self.photos_empty)
+        apps = self.page('apps', 'Apps', 'application-x-executable-symbolic')
+        self.apps_refresh = icon_button('view-refresh-symbolic', 'Refresh phone apps', lambda *_: self.load_apps(True), 'flat')
+        self.heading(apps, 'Phone apps on your laptop',
+            'Open an app in a resizable window, or launch a complete phone desktop. Apps reflow as you resize.', self.apps_refresh)
+        self.desktop_group = desktop = self.group(apps, 'scrcpy desktop modes',
+            'A landscape phone workspace with an app launcher, recent-app dock and floating windows on supported phones. Resize or maximize the laptop window to adjust the workspace.')
+        self.desktop_start = self.button(desktop, 'Android desktop → laptop', 'Open desktop', lambda *_: self.start_phone_desktop(),
+            'Runs on a separate phone display. Uses automatic unlock and the screen-off option below.')
+        self.samsung_desktop_start = self.button(desktop, 'Samsung DeX → laptop (experimental)', 'Open DeX', lambda *_: self.start_phone_desktop('samsung_dex'),
+            'Uses Samsung DeX Home or One UI’s secondary launcher. Partial-support phones may have limited desktop features.')
+        self.samsung_desktop_status = label('Samsung DeX support is detected when the phone connects.', 'dim-label', wrap=True)
+        apps.append(self.samsung_desktop_status)
+        app_options = self.group(apps, 'App display')
+        self.apps_screen_off = Adw.SwitchRow(title='Keep phone display off',
+            subtitle='Turn off the phone’s physical screen while an app or phone desktop stays open on your laptop.')
+        self.apps_screen_off.set_active(app.preferences['apps_screen_off'])
+        self.apps_screen_off.connect('notify::active', lambda row, _: app.set_preference('apps_screen_off', row.get_active())
+            if not self.desktop_preferences_updating else None)
+        app_options.add(self.apps_screen_off)
+        self.apps_unlock_setup = self.button(app_options, 'Automatic phone unlock', 'Set up', lambda *_: self.setup_phone_unlock(),
+            'Enable Wake and unlock phone on Android, then save your PIN or password in the desktop keyring.')
+        self.apps_stop = self.button(app_options, 'Close the current phone display', 'Stop', lambda *_: self.execute('scrcpy', 'stop'))
+        self.apps_status = label('Connect your phone to load apps.', 'dim-label', wrap=True)
+        apps.append(self.apps_status)
+        self.apps_search = Gtk.SearchEntry(placeholder_text='Search phone apps', hexpand=True)
+        self.apps_search.connect('search-changed', lambda *_: self.filter_apps())
+        apps.append(self.apps_search)
+        self.apps_grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+            min_children_per_line=2, max_children_per_line=6, column_spacing=12, row_spacing=12)
+        self.apps_grid.add_css_class('app-grid')
+        apps.append(self.apps_grid)
+        self.apps_empty = self.empty('Your phone apps',
+            'Enable Phone apps and Phone screen and control (scrcpy) on Android, then start Shizuku.', 'application-x-executable-symbolic')
+        apps.append(self.apps_empty)
+
+        photos = self.page('photos', 'Gallery', 'image-x-generic-symbolic')
+        self.photos_button = Gtk.Button(label='Open Unity Gallery', halign=Gtk.Align.START)
+        self.photos_button.add_css_class('suggested-action')
+        self.photos_button.connect('clicked', self.open_gallery)
+        self.heading(photos, 'Unity Gallery', 'Browse photos and videos in the dedicated gallery app.')
+        photos.append(self.empty('Photos and videos have a new home',
+            'Unity Gallery loads thumbnails as you browse. Open an item to view the original and its information. Only Download keeps a permanent copy.',
+            'image-x-generic-symbolic'))
+        photos.append(self.photos_button)
+
+        devices = self.page('devices', 'Devices', 'computer-symbolic')
+        self.heading(devices, 'Connected devices', 'See the accessories connected to your laptop and phone.',
+            icon_button('view-refresh-symbolic', 'Refresh devices', self.refresh_peripherals, 'flat'))
+        self.laptop_peripheral_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.phone_peripheral_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        devices.append(self.laptop_peripheral_box)
+        devices.append(self.phone_peripheral_box)
+        bluetooth_access = self.group(devices, 'Bluetooth control')
+        self.bluetooth_access_row = Adw.SwitchRow(title='Allow this phone to control Bluetooth',
+            subtitle='The selected phone can connect laptop accessories and change their audio modes.')
+        self.bluetooth_access_row.set_subtitle_lines(3)
+        self.bluetooth_access_row.connect('notify::active', self.toggle_bluetooth_control)
+        bluetooth_access.add(self.bluetooth_access_row)
 
         connectivity = self.page('connectivity', 'Connectivity', 'network-wireless-symbolic')
         self.heading(connectivity, 'Your phone connections',
@@ -542,7 +527,7 @@ class Window(Adw.ApplicationWindow):
         audio_group = Adw.PreferencesGroup(title='Audio routing',
             description='Wi-Fi sends stereo; Bluetooth sends mono. Both links stay connected.')
         self.audio_route = Adw.SwitchRow(title='Play laptop audio on this phone',
-            subtitle='Enable Laptop audio on phone in the Android Features page, then connect.')
+            subtitle='Enable Phone and laptop audio in the phone’s Media page, then connect.')
         self.audio_route.set_subtitle_lines(3)
         self.audio_route.set_title_lines(2)
         self.audio_route.set_sensitive(False)
@@ -566,6 +551,23 @@ class Window(Adw.ApplicationWindow):
         self.phone_audio_route.set_sensitive(False)
         self.phone_audio_route.connect('notify::active', self.toggle_audio_route)
         audio_group.add(self.phone_audio_route)
+        inputs = Adw.PreferencesGroup(title='Phone camera and microphone',
+            description='Remember access once in the phone’s Media page, then start sharing here and select the Unity device in any camera app, call app, or system settings. Sharing keeps running when this window is closed. Wi-Fi / LAN required.')
+        self.input_rows = {}
+        self.input_state = {}
+        self.input_updating = False
+        self.camera_facing = Adw.ComboRow(title='Phone camera lens', use_subtitle=True,
+            model=Gtk.StringList.new(['Back camera', 'Front camera']))
+        inputs.add(self.camera_facing)
+        for kind, title in (('camera', 'Use phone as laptop camera'), ('microphone', 'Use phone as laptop microphone')):
+            row = Adw.SwitchRow(title=title, subtitle='Enable Phone ' + kind + ' in the phone’s Media page, then connect.')
+            row.set_subtitle_lines(3)
+            row.set_sensitive(False)
+            row.connect('notify::active', self.toggle_phone_input, kind)
+            self.input_rows[kind] = row
+            inputs.add(row)
+        self.button(inputs, 'Laptop camera support', 'Setup', lambda *_: self.phone_camera_setup())
+        media.append(inputs)
         media.append(audio_group)
         sound_group = self.group(media, 'Device volume')
         self.sound_widgets = {}
@@ -690,12 +692,12 @@ class Window(Adw.ApplicationWindow):
             lambda *_: self.execute('lock', 'lock'), 'Enable Remote device locking and activate phone locking in Android’s Features page.')
         self.unlock_phone_button = self.button(lock, 'Wake and unlock phone', 'Unlock',
             lambda *_: self.unlock_phone(),
-            'Uses your saved credential when configured. Enable Wake and unlock phone in Android Features.')
+            'Uses your saved credential when configured. Enable Wake and unlock phone in the phone’s Remote control page.')
         self.unlock_setup_button = self.button(lock, 'Automatic phone unlock', 'Set up', lambda *_: self.setup_phone_unlock(),
             'Save or remove this phone’s PIN/password in your desktop keyring.')
         self.unlock_pending = False
         self.mirror_pending = False
-        mirror = self.group(remote, 'Screen sharing', 'Start Shizuku and enable Phone screen and control (scrcpy) in Android Features. No repeated capture prompt.')
+        mirror = self.group(remote, 'Screen sharing', 'Start Shizuku and enable Phone screen and control (scrcpy) in the phone’s Screen sharing page. No repeated capture prompt.')
         self.scrcpy_control = Adw.SwitchRow(title='Control phone from laptop', subtitle='Use the laptop keyboard, mouse and touchpad in the scrcpy window.')
         self.scrcpy_control.set_active(True)
         mirror.add(self.scrcpy_control)
@@ -727,7 +729,7 @@ class Window(Adw.ApplicationWindow):
         self.stop_screen_button = self.button(screens, 'End screen sharing', 'Stop', lambda *_: self.stop_screen_sharing())
         self.laptop_display_button = self.button(screens, 'Laptop display', 'Turn off', self.toggle_laptop_display,
             'Restore the display at any time. Ending sharing or losing the connection also restores it.')
-        self.screen_status = Adw.ActionRow(title='No screen share', subtitle='Enable Screen sharing in the Android Features page, then connect.')
+        self.screen_status = Adw.ActionRow(title='No screen share', subtitle='Enable Screen sharing in the phone’s Screen sharing page, then connect.')
         self.screen_status.set_subtitle_lines(3)
         screens.add(self.screen_status)
         self.screen_state = {}
@@ -736,7 +738,7 @@ class Window(Adw.ApplicationWindow):
         self.screen_fetching = False
         self.screen_sequence = 0
         self.screen_epoch = 0
-        rg = self.group(remote, 'Phone input' , 'Enable Unity’s keyboard or accessibility service on your phone first.')
+        rg = self.group(remote, 'Phone input', 'Enable Remote keyboard and touch in the phone’s Remote control page. Allow Unity in Shizuku, or use Unity’s keyboard and remote touch access. Unicode typing uses Unity’s keyboard.')
         self.remote_text, self.remote_button = self.entry_action(rg, 'Text to type', 'input-keyboard-symbolic',
             lambda *_: self.execute('remote_input', 'text', {'text': self.remote_text.get_text()}))
         self.pad = Gtk.DrawingArea(content_height=200)
@@ -780,6 +782,12 @@ class Window(Adw.ApplicationWindow):
         self.appearance_combo.connect('notify::selected', lambda row, _: app.set_preference('appearance',
             ['system', 'light', 'dark'][row.get_selected()]) if not self.desktop_preferences_updating else None)
         desktop.add(self.appearance_combo)
+        phone_notifications = self.group(settings, 'Phone notifications')
+        self.code_copy_switch = Adw.SwitchRow(title='Automatically copy verification codes',
+            subtitle='Copy codes from new phone notifications and SMS to this laptop’s clipboard.')
+        self.code_copy_switch.set_sensitive(False)
+        self.code_copy_switch.connect('notify::active', self.toggle_notification_code_copy)
+        phone_notifications.add(self.code_copy_switch)
         browser = self.group(settings, 'Firefox companion')
         self.firefox_switch = Adw.SwitchRow(title='Enable Firefox extension', subtitle='Allow the Session Continuity extension to share saved-page summaries and receive restore requests on this computer.')
         self.firefox_switch.set_subtitle_lines(3)
@@ -804,6 +812,44 @@ class Window(Adw.ApplicationWindow):
         self.cap_group = self.group(settings, 'Permissions and capabilities', 'Features depend on the permissions and support available on your phone.')
         self.cap_rows = []
         self.nav.select_row(self.pages['overview'])
+
+    def fetch_notification_code_copy(self):
+        if self.authorized and not self.code_copy_pending:
+            self.code_copy_revision += 1
+            revision = self.code_copy_revision
+
+            def finished(value):
+                if revision == self.code_copy_revision:
+                    self.render_notification_code_copy(value)
+
+            self.client.call(ROOT, 'org.unityconnect.Manager1', 'NotificationCodeCopy',
+                done=finished, failed=lambda _: finished(None))
+
+    def render_notification_code_copy(self, enabled):
+        self.notification_code_copy = enabled if self.authorized else None
+        self.code_copy_switch.set_active(bool(self.notification_code_copy))
+        self.code_copy_switch.set_sensitive(self.notification_code_copy is not None and not self.code_copy_pending)
+
+    def toggle_notification_code_copy(self, row, _):
+        enabled = row.get_active()
+        if (not self.authorized or self.code_copy_pending or self.notification_code_copy is None
+                or enabled == self.notification_code_copy):
+            return
+        self.code_copy_pending = True
+        self.code_copy_revision += 1
+        row.set_sensitive(False)
+
+        def finished(value):
+            self.code_copy_pending = False
+            self.render_notification_code_copy(value)
+            self.fetch_notification_code_copy()
+
+        def failed(message):
+            finished(self.notification_code_copy)
+            self.error(message)
+
+        self.client.call(ROOT, 'org.unityconnect.Manager1', 'SetNotificationCodeCopy', '(b)', (enabled,),
+            done=lambda _: finished(enabled), failed=failed)
 
     def toggle_firefox(self, row, _):
         if self.firefox_updating or not self.authorized:
@@ -923,9 +969,196 @@ class Window(Adw.ApplicationWindow):
 
     def load_visible(self):
         page = self.stack.get_visible_child_name()
-        if page == 'photos' and self.enabled('photos'):
-            self.load_photos()
-            self.pump_previews()
+        if page == 'apps':
+            self.load_apps()
+            self.pump_app_icons()
+        if page == 'devices' and self.get_mapped() and not self.peripheral_poll:
+            self.fetch_laptop_peripherals()
+            self.peripheral_poll = GLib.timeout_add_seconds(5, self.poll_peripherals)
+
+    def poll_peripherals(self):
+        if not self.get_mapped() or self.stack.get_visible_child_name() != 'devices':
+            self.peripheral_poll = None
+            return False
+        self.fetch_laptop_peripherals()
+        return True
+
+    def refresh_peripherals(self, *_):
+        self.fetch_laptop_peripherals()
+        if self.enabled('peripherals'):
+            self.execute('peripherals', 'refresh')
+
+    def fetch_laptop_peripherals(self):
+        if not self.authorized or self.laptop_scan_pending or self.laptop_peripheral_pending:
+            return
+        self.laptop_scan_pending = True
+        revision = self.laptop_peripheral_revision
+
+        def finished(snapshot=None, error=''):
+            self.laptop_scan_pending = False
+            if self.authorized and revision == self.laptop_peripheral_revision and not self.laptop_peripheral_pending:
+                self.laptop_peripherals = json.loads(snapshot) if snapshot else None
+                self.laptop_scan_error = error
+                self.render_peripherals()
+
+        self.client.call(ROOT, 'org.unityconnect.Manager1', 'GetPeripherals', done=finished,
+            failed=lambda message: finished(error=message))
+
+    def laptop_peripheral_action(self, action, data):
+        if not self.authorized or self.laptop_peripheral_pending:
+            return
+        self.laptop_peripheral_pending = True
+        self.laptop_peripheral_revision += 1
+        self.render_peripherals()
+
+        def finished(snapshot=None, error=None):
+            self.laptop_peripheral_pending = False
+            if error:
+                self.toasts.add_toast(Adw.Toast(title=error))
+            elif self.authorized:
+                self.laptop_peripherals = json.loads(snapshot)
+            self.render_peripherals()
+            if error:
+                self.fetch_laptop_peripherals()
+
+        self.client.call(ROOT, 'org.unityconnect.Manager1', 'ControlPeripherals', '(ss)',
+            (action, json.dumps(data)), finished, failed=lambda error: finished(error=error))
+
+    def phone_peripheral_action(self, path, generation, action, data):
+        if (path != self.path or generation != self.generation or not self.enabled('peripherals')
+                or self.phone_peripheral_pending is not None):
+            return
+        if action != 'headset_settings' and not self.phone_peripherals.get('control'):
+            return
+        if 'id' in data and not any(device['id'] == data['id'] for device in self.phone_peripherals.get('devices', [])):
+            return
+        token = (path, generation)
+        self.phone_peripheral_pending = token
+        self.render_peripherals()
+
+        def finished(_):
+            if self.phone_peripheral_pending == token:
+                self.phone_peripheral_pending = None
+                self.render_peripherals()
+
+        self.execute('peripherals', action, data, done=finished)
+
+    def toggle_bluetooth_control(self, row, _):
+        if self.bluetooth_permission_updating or not self.authorized or not self.path:
+            return
+        self.client.call(self.path, 'org.unityconnect.Device1', 'SetBluetoothControl', '(b)',
+            (row.get_active(),), failed=lambda message: (self.render_peripherals(), self.error(message)))
+
+    def render_peripherals(self):
+        if not self.authorized:
+            self.laptop_peripherals = None
+            self.laptop_scan_error = ''
+        laptop = self.laptop_peripherals or {}
+        peer = self.devices.get(self.path, {})
+        self.bluetooth_permission_updating = True
+        self.bluetooth_access_row.set_active(self.laptop_bluetooth_allowed)
+        self.bluetooth_access_row.set_sensitive(bool(self.authorized and peer.get('Connected')))
+        self.bluetooth_permission_updating = False
+        if self.phone_peripheral_pending != (self.path, self.generation):
+            self.phone_peripheral_pending = None
+        laptop_message = ('Allow Unity access to list laptop devices.' if not self.authorized else
+            self.laptop_scan_error or ('Checking the laptop for connected devices…' if not laptop else
+                'No supported accessories detected. The hardware inventory is incomplete.' if laptop.get('partial') else
+                'No external devices connected.'))
+        self.render_peripheral_group(self.laptop_peripheral_box, 'Laptop', laptop.get('name') or GLib.get_host_name(),
+            laptop, laptop_message, local=True)
+
+        phone = self.phone_peripherals if self.enabled('peripherals') else {}
+        capability = self.capabilities.get('peripherals', {})
+        if not peer.get('Connected'):
+            phone_message = 'Connect your phone to see its accessories.'
+        elif not self.authorized:
+            phone_message = 'Allow Unity access to list phone devices.'
+        elif not self.enabled('peripherals'):
+            phone_message = ('Enable Connected devices in Unity on your phone and in laptop Settings.'
+                if capability.get('status') == 'disabled' else 'Update Unity on your phone to share its connected devices.')
+        elif not phone:
+            phone_message = 'Waiting for the phone’s device list…'
+        else:
+            phone_message = 'No external devices connected.'
+        self.render_peripheral_group(self.phone_peripheral_box, 'Phone', phone.get('name') or peer.get('Name'),
+            phone, phone_message)
+
+    def render_peripheral_group(self, box, host, name, inventory, empty, local=False):
+        busy = self.laptop_peripheral_pending if local else self.phone_peripheral_pending is not None
+        legacy = not local and self.capabilities.get('peripherals', {}).get('revision', 0) < 2
+        signature = (name, inventory, empty, busy, None if local else (self.path, self.generation, legacy))
+        if self.peripheral_signatures.get(host) == signature:
+            return
+        self.peripheral_signatures[host] = signature
+        self.clear(box)
+        group = self.group(box, f'{host} · {name}' if name else host)
+        devices = inventory.get('devices', [])
+        controls = inventory.get('control', local)
+        path, generation = self.path, self.generation
+        apply = self.laptop_peripheral_action if local else (
+            lambda action, data: self.phone_peripheral_action(path, generation, action, data))
+        if inventory.get('scan'):
+            self.button(group, 'Discover nearby Bluetooth accessories', 'Scan',
+                lambda *_: apply('bluetooth_scan', {})).set_sensitive(not busy)
+        if not devices:
+            group.add(Adw.ActionRow(title=empty, title_lines=3, use_markup=False))
+        if not local and inventory and not controls and not legacy:
+            group.add(Adw.ActionRow(title='Phone Bluetooth control',
+                subtitle='Allow paired computers to control Bluetooth in Devices on your phone.',
+                subtitle_lines=3, use_markup=False))
+        kinds = {'audio': ('Headphones / audio', 'audio-headphones-symbolic'),
+            'mouse': ('Mouse', 'input-mouse-symbolic'), 'keyboard': ('Keyboard', 'input-keyboard-symbolic'),
+            'webcam': ('Webcam', 'camera-web-symbolic'), 'storage': ('USB storage', 'drive-removable-media-symbolic'),
+            'bluetooth': ('Bluetooth device', 'bluetooth-symbolic')}
+        transports = {'bluetooth': 'Bluetooth (wireless)', 'usb': 'USB', 'wired': 'Wired', 'external': 'External'}
+        mode_titles = {'media': 'Media audio', 'calls': 'Phone calls', 'media_calls': 'Media audio and calls',
+            'le_audio': 'Media audio and calls', 'off': 'Off'}
+        for device in devices:
+            kind, icon = kinds[device['kind']]
+            subtitle = f"{kind} · {transports[device['transport']]}"
+            connected, paired = device.get('connected'), device.get('paired')
+            if connected is True:
+                subtitle += ' · Connected'
+            elif paired is True:
+                subtitle += ' · Paired' if connected is None else ' · Paired · Disconnected'
+            elif paired is False:
+                subtitle += ' · Nearby'
+            modes = device.get('modes', []) if controls else []
+            profiles = device.get('profiles', {}) if controls else {}
+            row_type = Adw.ExpanderRow if len(modes) > 1 or profiles else Adw.ActionRow
+            row = row_type(title=device['name'], subtitle=subtitle, use_markup=False)
+            if len(modes) > 1:
+                selector = Adw.ComboRow(title='Audio mode', model=Gtk.StringList.new([mode_titles[mode] for mode in modes]))
+                current = device.get('mode')
+                selector.set_selected(modes.index(current) if current in modes else Gtk.INVALID_LIST_POSITION)
+                selector.connect('notify::selected', lambda widget, _, d=device['id'], m=modes:
+                    apply('headset_mode', {'id': d, 'mode': m[widget.get_selected()]})
+                    if widget.get_selected() < len(m) else None)
+                row.add_row(selector)
+            for profile, enabled in profiles.items():
+                toggle = Adw.SwitchRow(title=mode_titles[profile], active=enabled)
+                toggle.connect('notify::active', lambda widget, _, d=device['id'], p=profile:
+                    apply('headset_profile', {'id': d, 'profile': p, 'enabled': widget.get_active()}))
+                row.add_row(toggle)
+            if controls and device.get('link_control'):
+                action = 'bluetooth_disconnect' if connected is True else 'bluetooth_connect'
+                title = 'Disconnect' if connected is True else 'Pair and connect' if paired is False else 'Connect'
+                button = Gtk.Button(label=title, valign=Gtk.Align.CENTER)
+                button.connect('clicked', lambda _, a=action, d=device['id']: apply(a, {'id': d}))
+                row.add_suffix(button)
+                if isinstance(row, Adw.ActionRow):
+                    row.set_activatable_widget(button)
+            elif legacy and device['kind'] == 'audio' and device['transport'] == 'bluetooth':
+                button = Gtk.Button(label='Open on phone', valign=Gtk.Align.CENTER)
+                button.connect('clicked', lambda _, d=device['id']: apply('headset_settings', {'id': d}))
+                row.add_suffix(button)
+                row.set_activatable_widget(button)
+            row.set_sensitive(not busy)
+            row.set_title_lines(2)
+            row.set_subtitle_lines(3)
+            row.add_prefix(Gtk.Image(icon_name=icon))
+            group.add(row)
 
     def error(self, message):
         if self.get_application().keep_in_background(self) and not self.get_visible():
@@ -935,6 +1168,7 @@ class Window(Adw.ApplicationWindow):
             self.authorized = False
             self.render({})
             self.render_firefox('{}')
+            self.render_notification_code_copy(None)
             self.show_access_prompt()
             return
         if 'ServiceUnknown' in message or 'NameHasNoOwner' in message:
@@ -943,6 +1177,7 @@ class Window(Adw.ApplicationWindow):
             self.authorized = False
             self.render({})
             self.render_firefox('{}')
+            self.render_notification_code_copy(None)
         self.banner.set_title(message)
         self.banner.set_button_label('Retry')
         self.banner.set_revealed(True)
@@ -1009,9 +1244,12 @@ class Window(Adw.ApplicationWindow):
             self.operations.clear()
             self.render({})
             self.render_firefox('{}')
+            self.render_notification_code_copy(None)
             path = ROOT
         if path == ROOT and self.pairing_active and self.authorized:
             self.client.manager('PairingInfo', done=self.pairing)
+        if path == ROOT:
+            self.fetch_notification_code_copy()
         if path in self.operations:
             self.client.call(path, 'org.unityconnect.Operation1', 'GetState', done=lambda s: self.operation(path, json.loads(s)),
                              failed=lambda message: self.operation_error(path, message))
@@ -1047,8 +1285,11 @@ class Window(Adw.ApplicationWindow):
         self.authorized = bool(approved)
         if self.authorized:
             self.fetch_firefox()
+            if self.notification_code_copy is None:
+                self.fetch_notification_code_copy()
         else:
             self.render_firefox('{}')
+            self.render_notification_code_copy(None)
         self.access_button.set_visible(not self.authorized)
         if self.authorized:
             self.access_row.set_subtitle('Unity has access for this app session.')
@@ -1142,7 +1383,9 @@ class Window(Adw.ApplicationWindow):
             self.cap_rows.clear()
             for feature, cap in self.capabilities.items():
                 if feature in ('call_control', 'call_notifications'): continue
-                row = Adw.SwitchRow(title='Unity Messages bridge' if feature == 'sms' else 'Phone and laptop audio' if feature == 'audio' else feature.replace('_', ' ').title(), subtitle=cap['reason'] or cap['status'].replace('_', ' '))
+                title = {'sms': 'Unity Messages bridge', 'audio': 'Phone and laptop audio',
+                    'peripherals': 'Connected devices'}.get(feature, feature.replace('_', ' ').title())
+                row = Adw.SwitchRow(title=title, subtitle=cap['reason'] or cap['status'].replace('_', ' '))
                 row.set_subtitle_lines(3)
                 row.set_active(cap['status'] != 'disabled')
                 row.set_sensitive(self.authorized and cap['status'] in ('available', 'disabled', 'user_action_required'))
@@ -1151,7 +1394,7 @@ class Window(Adw.ApplicationWindow):
                 self.cap_group.add(row)
                 self.cap_rows.append(row)
         controls = [(self.find_button, 'find'), (self.url_button, 'urls'),
-                    (self.photos_button, 'photos'), (self.browse_button, 'browsing'), (self.remote_button, 'remote_input'),
+                    (self.browse_button, 'browsing'), (self.remote_button, 'remote_input'),
                     (self.unlock_phone_button, 'unlock'), (self.unlock_setup_button, 'unlock'), (self.scrcpy_start, 'scrcpy'), (self.lock_phone_button, 'lock'), (self.share_desktop_button, 'screen'), (self.view_phone_button, 'screen'),
                     (self.pad, 'remote_input'), (self.ringer_button, 'ringer'), (self.hotspot_button, 'hotspot')]
         for widget, feature in controls:
@@ -1161,14 +1404,15 @@ class Window(Adw.ApplicationWindow):
         for button in self.routine_buttons:
             button.set_sensitive(self.enabled('samsung_routines'))
         self.render_phone_connectivity(self.phone_connectivity_state)
+        self.render_peripherals()
         self.discovery_button.set_sensitive(self.authorized)
         self.unpair_button.set_sensitive(bool(self.authorized and self.path))
         groups = {'notifications': ['notifications'],
-                  'files': ['files', 'browsing'], 'photos': ['photos'], 'media': ['media', 'desktop_media', 'sound', 'audio', 'ringer'],
+                  'files': ['files', 'browsing'], 'media': ['media', 'desktop_media', 'sound', 'audio', 'camera', 'microphone', 'ringer'],
                   'remote': ['remote_input', 'find', 'lock', 'unlock', 'screen', 'scrcpy']}
         for page, features in groups.items():
             visible = any(self.capabilities.get(f, {}).get('status') in ('available', 'user_action_required') for f in features)
-            if page == 'media' and 'audio' in self.capabilities:
+            if page == 'media' and any(f in self.capabilities for f in ('audio', 'camera', 'microphone')):
                 visible = True
             if page == 'files':
                 visible = True
@@ -1177,9 +1421,12 @@ class Window(Adw.ApplicationWindow):
                 self.nav.select_row(self.pages['overview'])
         self.update_media_controls()
         self.render_sound(self.sound_state)
+        self.render_phone_inputs(self.input_state)
         self.render_audio_route(self.audio_state)
         self.render_screen(self.screen_state)
         self.render_scrcpy(self.scrcpy_state)
+        if self.enabled('apps'):
+            self.load_apps()
         self.render_file_selection()
         self.get_application().update_desktop()
 
@@ -1201,8 +1448,11 @@ class Window(Adw.ApplicationWindow):
         self.render_sound(state if connected else {})
         self.ringer_state = state.get('ringer', {}) if connected and self.authorized else {}
         self.render_phone_connectivity(state.get('phone_connectivity', {}) if connected and self.authorized else {})
+        self.phone_peripherals = state.get('peripherals', {}) if connected and self.authorized else {}
+        self.laptop_bluetooth_allowed = bool(connected and self.authorized and device.get('bluetooth_control'))
         if not connected:
             self.audio_pending = False
+        self.render_phone_inputs(state if connected else {})
         self.render_audio_route(state.get('audio', {}))
         self.render_screen(state.get('screen', {}))
         self.render_scrcpy(state.get('scrcpy', {}))
@@ -1220,18 +1470,12 @@ class Window(Adw.ApplicationWindow):
         self.render_notifications(state.get('notifications', {}))
         if not connected:
             self.generation += 1
+            self.render_apps()
             if self.file_sending:
                 self.file_send_token += 1
                 self.file_sending = False
                 self.file_send_error = 'Transfer interrupted. Reconnect and send the remaining files again.'
                 self.file_status.set_title('Transfer interrupted')
-            self.photos_loaded = False
-            self.photo_items, self.photo_widgets, self.preview_queue = {}, {}, []
-            self.gallery_copy_supported = False
-            self.preview_inflight = 0
-            self.clear(self.photos)
-            self.photos_empty.set_visible(True)
-            self.photo_status.set_label('Connect your phone to load previews.')
             self.clear(self.browser)
         else:
             self.banner.set_revealed(False)
@@ -1455,182 +1699,23 @@ class Window(Adw.ApplicationWindow):
                 self.error(op.get('error') or 'Operation failed')
         elif not meta['quiet']:
             self.toasts.add_toast(Adw.Toast(title=result.get('reason', 'Operation completed')
-                                          if op['feature'] == 'samsung_routines' else 'Operation completed'))
+                                          if op['feature'] in ('samsung_routines', 'peripherals') else 'Operation completed'))
 
-    def load_photos(self, force=False):
-        if not self.enabled('photos') or (self.photos_loaded and not force):
+    def open_gallery(self, *_):
+        executable = shutil.which('unity-gallery')
+        source = Path(__file__).resolve().parents[2] / 'Unity_Gallery/run.sh'
+        argv = [executable] if executable else [str(source)] if source.is_file() else None
+        if not argv:
+            self.error('Install Unity Gallery with: python3 scripts/install.py --component gallery')
             return
-        self.photos_loaded = True
-        self.photo_status.set_label('Loading your gallery…')
-        self.photos_button.set_sensitive(False)
-        self.execute('photos', 'list', done=self.show_photos, quiet=True)
-
-    def show_photos(self, result):
-        self.photos_button.set_sensitive(self.enabled('photos'))
-        if result is None:
-            self.photos_loaded = False
-            self.photo_status.set_label('Photos could not be loaded. Try Refresh.')
-            return
-        self.clear(self.photos)
-        self.gallery_copy_supported = bool(result.get('clipboard_supported'))
-        self.photo_items, self.photo_widgets, self.preview_queue = {}, {}, []
-        # A refreshed list expires Android's old selection tokens; pending responses
-        # may finish, but only tokens in the current gallery can update a tile.
-        for item in result.get('items', [])[:60]:
-            key = item['id']
-            self.photo_items[key] = item
-            button = Gtk.Button(tooltip_text=item.get('name', 'Photo'))
-            button.add_css_class('photo-tile')
-            button.set_overflow(Gtk.Overflow.HIDDEN)
-            button.connect('clicked', lambda _, k=key: self.open_photo(k))
-            context = Gtk.GestureClick(button=3)
-            context.connect('released', lambda gesture, count, x, y, b=button, k=key: self.photo_menu(b, k, x, y))
-            button.add_controller(context)
-            keyboard = Gtk.EventControllerKey()
-            keyboard.connect('key-pressed', lambda controller, value, code, state, b=button, k=key:
-                (self.photo_menu(b, k) or True) if value == Gdk.KEY_Menu or value == Gdk.KEY_F10 and state & Gdk.ModifierType.SHIFT_MASK else False)
-            button.add_controller(keyboard)
-            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=156)
-            stack = Gtk.Stack(height_request=144, hexpand=True)
-            picture = ThumbnailPicture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
-            stack.add_named(picture, 'image')
-            placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
-            placeholder.append(Gtk.Image(icon_name='video-x-generic-symbolic' if item.get('kind') == 'video' else 'image-x-generic-symbolic', pixel_size=32))
-            hint = label('Loading preview…', 'dim-label')
-            hint.add_css_class('caption')
-            placeholder.append(hint)
-            stack.add_named(placeholder, 'empty')
-            overlay = Gtk.Overlay(child=stack)
-            if item.get('kind') == 'video':
-                badge = Gtk.Box(spacing=4, halign=Gtk.Align.END, valign=Gtk.Align.END, margin_end=6, margin_bottom=6)
-                badge.add_css_class('osd')
-                badge.append(Gtk.Image(icon_name='media-playback-start-symbolic'))
-                badge.append(label(self.playback_time(item.get('duration', 0))))
-                overlay.add_overlay(badge)
-            tile.append(overlay)
-            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            info.add_css_class('photo-info')
-            name = label(item.get('name', 'Photo'), ellipsize=Pango.EllipsizeMode.MIDDLE)
-            name.set_max_width_chars(18)
-            info.append(name)
-            caption = label(timestamp(item.get('timestamp'), True) or size_text(item.get('size')), 'dim-label', ellipsize=Pango.EllipsizeMode.END)
-            caption.add_css_class('caption')
-            info.append(caption)
-            tile.append(info)
-            button.set_child(tile)
-            drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
-            drag.connect('prepare', lambda source, x, y, k=key: self.prepare_gallery_drag(source, k))
-            button.add_controller(drag)
-            button.set_tooltip_text(item.get('name', 'Photo') + '\nDrag to copy the original into another app or folder.')
-            self.photos.insert(button, -1)
-            self.photo_widgets[key] = {'stack': stack, 'picture': picture, 'hint': hint, 'texture': None, 'drag': drag}
-            if result.get('preview_supported'):
-                self.preview_queue.append(key)
-            else:
-                hint.set_label('Preview unavailable')
-        count = len(self.photo_items)
-        self.photos_empty.set_visible(not count)
-        self.photo_status.set_label(f'{count} photos and videos' if result.get('preview_supported') else
-            'Update the Android companion to load low-resolution previews.' if count else 'No photos or videos available. Check gallery access on your phone.')
-        self.pump_previews()
-
-    def prepare_gallery_drag(self, source, key):
-        if key not in self.photo_items or not self.enabled('photos') or not self.enabled('files'):
-            return None
-        if self.photo_items[key].get('size', 0) > MAX_FILE:
-            self.error('This file exceeds Unity’s 64 MiB transfer limit.')
-            return None
-        texture = self.photo_widgets[key]['texture']
-        if texture:
-            source.set_icon(texture, 0, 0)
-        return GalleryDragProvider(self, key)
-
-    def pump_previews(self):
-        if self.stack.get_visible_child_name() != 'photos' or not self.enabled('photos'):
-            return
-        while self.preview_queue and self.preview_inflight < 2:
-            key = self.preview_queue.pop(0)
-            self.preview_inflight += 1
-            self.execute('photos', 'preview', {'id': key, 'edge': 256}, done=lambda result, k=key: self.show_preview(k, result), quiet=True)
-
-    def show_preview(self, key, result):
-        self.preview_inflight = max(0, self.preview_inflight - 1)
-        widgets = self.photo_widgets.get(key)
-        if widgets:
-            texture = image_texture(result.get('preview')) if result and result.get('id') == key else None
-            widgets['texture'] = texture
-            if texture:
-                widgets['picture'].set_paintable(texture)
-                widgets['stack'].set_visible_child_name('image')
-            else:
-                widgets['hint'].set_label('Preview unavailable')
-        self.pump_previews()
-
-    def open_photo(self, key):
-        item = self.photo_items.get(key)
-        if not item:
-            return
-        dialog = Adw.Dialog(title=item.get('name', 'Photo'), content_width=620, content_height=540)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        box.append(Adw.HeaderBar())
-        picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True, vexpand=True)
-        picture.set_paintable(self.photo_widgets[key]['texture'])
-        box.append(picture)
-        info = inset(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12), 18)
-        info.append(label(item.get('name', 'Photo'), 'heading', wrap=True))
-        details = [size_text(item.get('size'))]
-        if item.get('width') and item.get('height'):
-            details.append(f"{item['width']} × {item['height']}")
-        info.append(label(' · '.join(details), 'dim-label'))
-        info.append(label('Low-resolution preview · Download for original quality', 'dim-label', wrap=True))
-        download = Gtk.Button(label='Download original', halign=Gtk.Align.END)
-        download.add_css_class('suggested-action')
-        download.set_sensitive(self.enabled('photos') and self.enabled('files'))
-        download.connect('clicked', lambda *_: self.gallery_action(key, 'get'))
-        actions = Gtk.Box(spacing=8, halign=Gtk.Align.END)
-        copy = Gtk.Button(label='Copy to clipboard', sensitive=self.enabled('photos') and self.enabled('files') and self.gallery_copy_supported)
-        copy.connect('clicked', lambda *_: self.gallery_action(key, 'copy'))
-        actions.append(copy); actions.append(download)
-        info.append(actions)
-        box.append(info)
-        dialog.set_child(box)
-        dialog.present(self)
-
-    def photo_menu(self, button, key, x=None, y=None):
-        if key not in self.photo_items:
-            return
-        popover = Gtk.Popover(autohide=True)
-        popover.set_parent(button)
-        if x is not None:
-            rect = Gdk.Rectangle(); rect.x = int(x); rect.y = int(y); rect.width = rect.height = 1
-            popover.set_pointing_to(rect)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
-        for title, action in [('Copy to clipboard', 'copy'), ('Download original', 'get')]:
-            control = Gtk.Button(label=title, sensitive=self.enabled('photos') and self.enabled('files') and (action != 'copy' or self.gallery_copy_supported))
-            if action == 'copy' and not self.gallery_copy_supported: control.set_tooltip_text('Update the Android companion to copy original files.')
-            control.add_css_class('flat')
-            control.connect('clicked', lambda _, a=action: (popover.popdown(), self.gallery_action(key, a)))
-            box.append(control)
-        popover.set_child(box)
-        popover.connect('closed', lambda *_: popover.unparent())
-        popover.popup()
-
-    def gallery_action(self, key, action):
-        if key not in self.photo_items or not self.enabled('photos') or not self.enabled('files'):
-            return
-        if action == 'copy' and not self.gallery_copy_supported:
-            self.error('Update the Android companion to copy gallery originals.')
-            return
-        name = self.photo_items[key].get('name', 'Gallery item')
-        self.photo_status.set_label(f'Downloading {name}' + (' for the clipboard…' if action == 'copy' else '…'))
-        def finished(result):
-            if result is None:
-                self.photo_status.set_label('Could not download this item. Check the connection and try again.')
-            elif action == 'copy':
-                self.photo_status.set_label('File copied. Its temporary copy is removed when the clipboard changes.')
-            else:
-                self.photo_status.set_label(f'Downloaded {name}. Your original download is kept.')
-        self.execute('photos', action, {'id': key}, done=finished)
+        if self.path and self.path in self.devices:
+            device_id = self.devices[self.path].get('Id')
+            if device_id:
+                argv += ['--device', device_id]
+        try:
+            Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE)
+        except GLib.Error as error:
+            self.error(str(error))
 
     def show_browser(self, result):
         if result is None:
@@ -1923,6 +2008,272 @@ class Window(Adw.ApplicationWindow):
             self.phone_keyring('store' if selected == 'save' else 'clear', value, saved)
         dialog.connect('response', response); dialog.present(self)
 
+    def load_apps(self, force=False):
+        target = self.path, self.generation
+        if not self.enabled('apps') or self.apps_request or self.apps_loaded == target and not force:
+            return
+        request = (target, object())
+        self.apps_request = request
+        self.apps_notice = ''
+        self.render_apps()
+        def loaded(result):
+            if self.apps_request is not request: return
+            self.apps_request = None
+            if target != (self.path, self.generation) or not self.enabled('apps'): return
+            self.apps_loaded = target
+            self.desktop_modes = (result or {}).get('desktop_modes', {})
+            self.app_items = [item for item in (result or {}).get('apps', []) if isinstance(item, dict)
+                and isinstance(item.get('package'), str) and isinstance(item.get('name'), str)]
+            self.clear_app_grid()
+            self.app_rows = []
+            self.app_icon_revision += 1
+            self.app_icon_queue, self.app_icon_cache = [], {}
+            self.app_icon_inflight = 0
+            for item in self.app_items:
+                row = Gtk.FlowBoxChild()
+                button = Gtk.Button(tooltip_text=item['name'] + '\n' + item['package'], hexpand=True)
+                button.add_css_class('flat')
+                button.add_css_class('app-tile')
+                button.phone_app_package = item['package']
+                tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, width_request=112)
+                icon = Gtk.Image(icon_name='application-x-executable-symbolic', pixel_size=64, halign=Gtk.Align.CENTER)
+                tile.append(icon)
+                name = Gtk.Label(label=item['name'], use_markup=False, wrap=True, lines=2, max_width_chars=14,
+                    ellipsize=Pango.EllipsizeMode.END, justify=Gtk.Justification.CENTER, height_request=36)
+                tile.append(name)
+                button.set_child(tile); row.set_child(button)
+                button.connect('clicked', lambda _, package=item['package']: self.start_phone_app(package))
+                context = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+                context.connect('pressed', self.open_app_context_menu, item)
+                row.add_controller(context)
+                self.apps_grid.append(row)
+                self.app_rows.append((row, button, (item['name'] + ' ' + item['package']).casefold()))
+                self.app_icon_queue.append((item['package'], icon, row))
+            if result is None: self.apps_notice = 'Could not load phone apps. Refresh to try again.'
+            elif result.get('truncated'): self.apps_notice = 'Showing the first apps; the phone app list reached its size limit.'
+            self.render_apps()
+            self.pump_app_icons()
+        self.execute('apps', 'list', done=loaded)
+
+    def clear_app_grid(self):
+        if self.app_context_menu is not None:
+            self.app_context_menu.popdown()
+        self.clear(self.apps_grid)
+
+    def open_app_context_menu(self, gesture, presses, x, y, item):
+        if presses != 1 or not self.enabled('apps'):
+            return
+        target = self.path, self.generation
+        try:
+            launcher = PhoneAppLauncher(self.path.rsplit('/d_', 1)[-1], item['package'])
+            pinned = launcher.is_pinned()
+        except (OSError, ValueError) as error:
+            self.toasts.add_toast(Adw.Toast(title=f'Could not read app launcher: {error}'))
+            return
+        if self.app_context_menu is not None:
+            self.app_context_menu.popdown()
+        popover = Gtk.Popover(has_arrow=False)
+        action = Gtk.Button(label='Unpin from laptop apps' if pinned else 'Pin to laptop apps')
+        action.add_css_class('flat')
+        popover.set_child(action)
+        popover.set_parent(gesture.get_widget())
+        point = Gdk.Rectangle()
+        point.x, point.y, point.width, point.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(point)
+
+        def closed(menu):
+            if self.app_context_menu is menu:
+                self.app_context_menu = None
+            menu.unparent()
+
+        def toggle(_):
+            popover.popdown()
+            if target != (self.path, self.generation) or not self.enabled('apps'):
+                return
+            try:
+                ctl = Path(__file__).resolve().parents[2] / 'libexec/unity/unityctl'
+                if not os.access(ctl, os.X_OK):
+                    ctl = shutil.which('unityctl') or Path.home() / '.local/libexec/unity/unityctl'
+                if not os.access(ctl, os.X_OK):
+                    raise OSError('Unity CLI is unavailable')
+                launcher.register(item['name'], ctl, pinned=not pinned, icon=launcher.cached_icon())
+            except OSError as error:
+                self.toasts.add_toast(Adw.Toast(title=f'Could not update app launcher: {error}'))
+                return
+            message = 'Removed from laptop apps' if pinned else 'Pinned to laptop apps'
+            self.toasts.add_toast(Adw.Toast(title=message))
+
+        popover.connect('closed', closed)
+        action.connect('clicked', toggle)
+        self.app_context_menu = popover
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        popover.popup()
+
+    @staticmethod
+    def app_icon_texture(result):
+        icon = (result or {}).get('icon')
+        if not isinstance(icon, dict) or icon.get('mime') != 'image/png' or icon.get('width') != 64 or icon.get('height') != 64:
+            return None
+        try:
+            data = icon['data']
+            if not isinstance(data, str) or len(data) > 32768: return None
+            raw = base64.b64decode(data, validate=True)
+            if len(raw) > 24576 or raw[:8] != b'\x89PNG\r\n\x1a\n' or raw[12:16] != b'IHDR' or int.from_bytes(raw[16:20], 'big') != 64 or int.from_bytes(raw[20:24], 'big') != 64:
+                return None
+            return Gdk.Texture.new_from_bytes(GLib.Bytes.new(raw))
+        except (KeyError, ValueError, GLib.Error):
+            return None
+
+    def pump_app_icons(self):
+        if not self.enabled('apps') or self.stack.get_visible_child_name() != 'apps': return
+        target, revision = (self.path, self.generation), self.app_icon_revision
+        while self.app_icon_inflight < 2 and self.app_icon_queue:
+            # Prioritize matching apps when the user searches while icons load.
+            index = next((i for i, (_, _, row) in enumerate(self.app_icon_queue) if row.get_visible()), None)
+            if index is None: break
+            package, icon, _ = self.app_icon_queue.pop(index)
+            self.app_icon_inflight += 1
+            def loaded(result, package=package, icon=icon):
+                if target != (self.path, self.generation) or revision != self.app_icon_revision: return
+                self.app_icon_inflight -= 1
+                if self.enabled('apps') and result and result.get('package') == package:
+                    texture = self.app_icon_texture(result)
+                    if texture:
+                        self.app_icon_cache[package] = texture
+                        self.cache_phone_app(package, result)
+                        icon.set_from_paintable(texture)
+                self.pump_app_icons()
+            self.execute('apps', 'icon', {'package': package}, done=loaded, quiet=True)
+
+    def filter_apps(self):
+        query = self.apps_search.get_text().strip().casefold()
+        visible = 0
+        for row, _, text in self.app_rows:
+            match = query in text
+            row.set_visible(match)
+            visible += int(match)
+        self.apps_empty.set_visible(visible == 0)
+        self.apps_grid.set_visible(visible > 0)
+        self.apps_empty.set_title('No matching apps' if query and self.app_rows else 'Your phone apps')
+        self.pump_app_icons()
+
+    def render_apps(self):
+        target = self.path, self.generation
+        available = self.enabled('apps')
+        if self.apps_loaded not in (None, target) or self.apps_request and self.apps_request[0] != target or not available:
+            self.apps_loaded = self.apps_request = None
+            self.app_items, self.app_rows = [], []
+            self.desktop_modes = {}
+            self.app_icon_revision += 1
+            self.app_icon_queue, self.app_icon_cache = [], {}
+            self.app_icon_inflight = 0
+            self.apps_notice = ''
+            self.clear_app_grid()
+        active = self.scrcpy_state.get('state') in ('starting', 'streaming')
+        sessions = self.app_sessions()
+        app_windows = sessions and all(session.get('app') for session in sessions)
+        busy = bool(active or self.mirror_pending)
+        app_busy = bool(self.mirror_pending or active and not app_windows or any(session.get('state') == 'starting' for session in sessions))
+        open_apps = {session.get('app') for session in sessions}
+        self.apps_refresh.set_sensitive(available and not self.apps_request)
+        self.apps_screen_off.set_sensitive(not busy)
+        self.apps_unlock_setup.set_sensitive(self.enabled('unlock') and not busy)
+        self.apps_stop.set_sensitive(self.enabled('scrcpy') and active)
+        self.apps_stop.set_label('Close all windows' if len(sessions) > 1 else 'Stop')
+        for button in (self.desktop_start, self.desktop_quick):
+            button.set_sensitive(available and self.enabled('scrcpy') and not busy)
+        samsung = self.desktop_modes.get('samsung_dex', {})
+        for button in (self.samsung_desktop_start, self.samsung_desktop_quick):
+            button.set_sensitive(available and self.enabled('scrcpy') and bool(samsung.get('available')) and not busy)
+        self.samsung_desktop_status.set_label('Samsung DeX: ' + (samsung.get('reason') or 'Connect the phone and refresh apps to detect its secondary-display launcher.'))
+        self.apps_search.set_sensitive(available)
+        for _, button, _ in self.app_rows:
+            button.set_sensitive(available and self.enabled('scrcpy') and not app_busy and getattr(button, 'phone_app_package', None) not in open_apps)
+        message = 'Connect your phone, enable Phone apps and allow Unity in Shizuku on Android.'
+        if available:
+            message = (self.apps_notice or f'{len(self.app_items)} phone apps · Click an app to open its virtual display.')
+            if self.apps_request: message = 'Loading phone apps…'
+            if not self.enabled('scrcpy'): message = 'Enable Phone screen and control (scrcpy) on Android to open apps.'
+            if self.scrcpy_state.get('error'): message = self.scrcpy_state['error']
+            if active:
+                package = self.scrcpy_state.get('app')
+                if self.scrcpy_state.get('desktop'):
+                    message = ('Samsung DeX ' if self.scrcpy_state.get('desktop_mode') == 'samsung_dex' else 'Phone desktop ') + ('starting…' if self.scrcpy_state['state'] == 'starting' else 'open. Resize the window to reflow the workspace; launch apps from the desktop.')
+                else:
+                    message = (f'{package} · Resizable app window ' + ('starting…' if self.scrcpy_state['state'] == 'starting' else 'open. Drag the window edges to reflow the app.')) if package else 'Phone screen sharing is active. Press Stop before opening an app.'
+                if app_windows:
+                    message = f"{len(sessions)} app window{'s' if len(sessions) != 1 else ''} open · Open another app from the grid. Close a window individually or use the button above to close all."
+                if (package or self.scrcpy_state.get('desktop')) and self.scrcpy_state.get('screen_off'): message += ' Phone screen off requested.'
+            if self.mirror_pending: message = 'Unlocking phone before opening the display…'
+        self.apps_status.set_label(message)
+        self.filter_apps()
+
+    def cache_phone_app(self, package, result=None):
+        device = (self.path or '').rsplit('/d_', 1)[-1]
+        try:
+            launcher = PhoneAppLauncher(device, package)
+            launcher.cache.mkdir(parents=True, exist_ok=True)
+            name = next((item['name'] for item in self.app_items if item['package'] == package), package)
+            replace_file(launcher.cache / (package + '.json'), json.dumps({'name': name}).encode())
+            if result and self.app_icon_texture(result):
+                raw = base64.b64decode(result['icon']['data'], validate=True)
+                replace_file(launcher.cache / (package + '.png'), raw)
+                if launcher.is_pinned():
+                    launcher.register(name, icon=raw)
+        except (OSError, KeyError, ValueError):
+            pass
+
+    def app_sessions(self):
+        active = self.scrcpy_state.get('state') in ('starting', 'streaming')
+        return self.scrcpy_state.get('sessions', [self.scrcpy_state] if active else [])
+
+    def start_phone_app(self, package):
+        self.cache_phone_app(package)
+        target = self.path, self.generation
+        def launch(result=None):
+            if target != (self.path, self.generation): return
+            if result: self.cache_phone_app(package, result)
+            self.start_phone_display({'app': package, 'resizable': True})
+        if package in self.app_icon_cache: launch()
+        else: self.execute('apps', 'icon', {'package': package}, done=launch, quiet=True)
+
+    def start_phone_desktop(self, mode='android'):
+        if mode not in ('android', 'samsung_dex'): return
+        if mode == 'samsung_dex' and not self.desktop_modes.get(mode, {}).get('available'): return
+        self.start_phone_display({'desktop': True, 'desktop_mode': mode, 'resizable': True})
+
+    def start_phone_display(self, options):
+        sessions = self.app_sessions()
+        if not self.enabled('apps') or not self.enabled('scrcpy') or self.mirror_pending:
+            return
+        if sessions and (not options.get('app') or any(not session.get('app') for session in sessions) or any(session.get('app') == options.get('app') for session in sessions)):
+            return
+        target = self.path, self.generation
+        options = dict(options, control=True, screen_off=self.apps_screen_off.get_active())
+        pending = (target, object())
+        self.mirror_pending = pending
+        self.apps_notice = ''
+        self.render_scrcpy(self.scrcpy_state)
+        def begin(result):
+            if self.mirror_pending is not pending: return
+            self.mirror_pending = False
+            if target != (self.path, self.generation) or not self.enabled('apps') or not self.enabled('scrcpy'):
+                self.render_apps(); return
+            if self.enabled('unlock') and (not result or result.get('state') != 'unlocked'):
+                self.apps_notice = 'Phone is still locked. Set up automatic phone unlock or unlock it on the phone, then try again.'
+                self.render_scrcpy(self.scrcpy_state)
+                return
+            previous = list(self.app_sessions())
+            self.render_scrcpy(dict(options, state='starting', sessions=previous + [dict(options, state='starting')]))
+            def started(result):
+                if target == (self.path, self.generation) and result is None:
+                    self.apps_notice = 'Could not open this app window. Check the phone connection and Shizuku.'
+                    if previous: self.render_scrcpy(dict(previous[0], sessions=previous))
+                    else: self.render_scrcpy({'state': 'failed', 'error': self.apps_notice})
+            self.execute('scrcpy', 'start', options, done=started)
+        if self.enabled('unlock'): self.unlock_phone(done=begin)
+        else: begin(None)
+
     def render_scrcpy(self, state):
         self.scrcpy_state = state
         if self.mirror_pending and self.mirror_pending[0] != (self.path, self.generation): self.mirror_pending = False
@@ -1931,9 +2282,10 @@ class Window(Adw.ApplicationWindow):
         self.scrcpy_stop.set_sensitive(self.enabled('scrcpy') and active)
         self.scrcpy_control.set_sensitive(not active and not self.mirror_pending)
         self.scrcpy_status.set_title('Unlocking phone…' if self.mirror_pending else 'Starting scrcpy…' if state.get('state') == 'starting' else
-                                     'Phone screen open in scrcpy' if active else 'scrcpy stopped')
+                                     'Phone desktop open in scrcpy' if active and state.get('desktop') else 'Phone app open in scrcpy' if active and state.get('app') else 'Phone screen open in scrcpy' if active else 'scrcpy stopped')
         self.scrcpy_status.set_subtitle('Unlocking with your saved credential before starting scrcpy.' if self.mirror_pending else state.get('error') or ('Close the scrcpy window or press Stop to end sharing.' if active else
             'Enable Phone screen and control (scrcpy) and allow Unity in Shizuku on Android.'))
+        self.render_apps()
         self.get_application().update_desktop()
 
     def start_screen(self, source):
@@ -2044,7 +2396,7 @@ class Window(Adw.ApplicationWindow):
         self.screen_blank_switch.set_sensitive(not active and self.screen_control_switch.get_active())
         self.screen_status.set_title(('Sharing computer screen' if screen.get('source') == 'desktop' else 'Viewing phone screen') if active else 'No screen share')
         self.screen_status.set_subtitle(screen.get('error') or screen.get('display_error') or ('Phone is a separate monitor beside the laptop display. Move windows between them in your desktop display settings.' if desktop and screen.get('extended_display') else 'Phone is the primary display; the laptop panel is disabled.' if desktop and screen.get('phone_primary') else 'Laptop display is off; restore it here or on the phone.' if desktop and not screen.get('display_on', True) else 'Approve capture on the sharing device…' if screen.get('state') == 'starting' else
-            'Live · Close the viewer or press Stop to end sharing.' if active else 'Enable Screen sharing in the Android Features page, then connect.'))
+            'Live · Close the viewer or press Stop to end sharing.' if active else 'Enable Screen sharing in the phone’s Screen sharing page, then connect.'))
         if active and screen.get('source') == 'phone' and not self.screen_viewer:
             self.open_screen_viewer()
         if self.screen_picture and (not active or self.screen_viewer_path != self.path):
@@ -2101,9 +2453,54 @@ class Window(Adw.ApplicationWindow):
             else:
                 cap = self.capabilities.get('audio', {})
                 subtitle = ('Update the Android companion to enable audio routing.' if cap.get('status') == 'unsupported' else
-                            'Enable Phone and laptop audio in the Android Features page, then connect.')
+                            'Enable Phone and laptop audio in the phone’s Media page, then connect.')
             row.set_subtitle(subtitle)
         self.get_application().update_desktop()
+
+    def phone_camera_setup(self):
+        helper = Path(__file__).resolve().parents[2] / 'libexec/unity/setup-phone-camera.py'
+        if not helper.is_file():
+            helper = Path(__file__).resolve().parents[1] / 'scripts/setup-phone-camera.py'
+        command = 'sudo python3 ' + shlex.quote(str(helper)) + ' --apply'
+        dialog = Adw.AlertDialog(heading='Set up phone camera support',
+            body='Your laptop needs the v4l2loopback driver and its utilities, v4l-utils, and FFmpeg. After installing them, run this one-time setup command in a terminal:\n\n' + command +
+                 '\n\nThen enable remembered camera access for this laptop in the phone’s Media page, start the camera here, and select “Unity Phone Camera” in your camera or call app. The microphone only needs PipeWire or PulseAudio and pulseaudio-utils.')
+        dialog.add_response('close', 'Close')
+        dialog.add_response('copy', 'Copy setup command')
+        dialog.connect('response', lambda _, response: self.get_clipboard().set(command) if response == 'copy' else None)
+        dialog.present(self)
+
+    def render_phone_inputs(self, state):
+        self.input_state = state
+        self.input_updating = True
+        try:
+            for kind, row in self.input_rows.items():
+                input_state = state.get(kind, {})
+                active = input_state.get('state') in ('starting', 'streaming')
+                row.set_active(active)
+                row.set_sensitive(self.enabled(kind))
+                if input_state.get('error'):
+                    subtitle = input_state['error']
+                elif input_state.get('state') == 'starting':
+                    subtitle = 'Connecting… Approve on the phone only if this computer has no remembered access. Turn off to cancel.'
+                elif active:
+                    name = 'Unity Phone Camera' if kind == 'camera' else 'Unity Phone Microphone'
+                    subtitle = 'Select “' + name + '” in your app or laptop settings. Turn off to stop sharing.'
+                elif self.enabled(kind):
+                    subtitle = 'Share the phone’s ' + kind + ' with laptop apps over Wi-Fi / LAN.'
+                else:
+                    subtitle = self.capabilities.get(kind, {}).get('reason') or 'Enable Phone ' + kind + ' in the phone’s Media page and update both apps.'
+                row.set_subtitle(subtitle)
+            self.camera_facing.set_sensitive(self.enabled('camera') and not self.input_rows['camera'].get_active())
+        finally:
+            self.input_updating = False
+
+    def toggle_phone_input(self, row, _, kind):
+        if self.input_updating:
+            return
+        active = row.get_active()
+        data = {'facing': 'front' if self.camera_facing.get_selected() == 1 else 'back'} if active and kind == 'camera' else {}
+        self.execute(kind, 'start' if active else 'stop', data, done=lambda _: self.refresh())
 
     def toggle_audio_route(self, row, _):
         if self.audio_updating or self.audio_pending:
@@ -2180,8 +2577,6 @@ class Window(Adw.ApplicationWindow):
                 info = path.stat()
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError(f'{path.name}: select a file. Compress folders before sending.')
-                if info.st_size > MAX_FILE:
-                    raise ValueError(f'{path.name}: exceeds the 64 MiB file limit.')
                 name = path.name
                 if len(name.encode('utf-8')) > 255 or any(c == '\\' or ord(c) < 32 or 127 <= ord(c) <= 159 for c in name):
                     raise ValueError(f'{name}: this filename cannot be transferred. Rename it first.')
@@ -2576,16 +2971,17 @@ def launch_messages(device):
 class App(Adw.Application):
     # SMS conversations belong to the standalone Unity Messages app.
     PAGE_TITLES = {'overview': 'Overview', 'notifications': 'Notifications',
-        'files': 'Files', 'photos': 'Photos', 'connectivity': 'Connectivity',
+        'files': 'Files', 'apps': 'Apps', 'photos': 'Gallery', 'connectivity': 'Connectivity',
         'media': 'Media', 'remote': 'Remote Control', 'firefox': 'Firefox', 'settings': 'Settings'}
     MENU_TITLES = {'file': 'File', 'phone': 'Phone', 'media': 'Media', 'screen': 'Screen',
                    'view': 'View', 'settings': 'Settings', 'help': 'Help'}
-    DEFAULT_PREFERENCES = {'keep_running': True, 'show_status': True, 'appearance': 'system', 'audio_transport': 'auto'}
+    DEFAULT_PREFERENCES = {'keep_running': True, 'show_status': True, 'appearance': 'system', 'audio_transport': 'auto', 'apps_screen_off': False}
     FEATURE_TITLES = {'sms': 'Unity Messages Bridge', 'urls': 'Link Sharing', 'find': 'Find Phone', 'files': 'File Transfers',
         'browsing': 'Browse Phone Files', 'photos': 'Photos and Videos', 'audio': 'Audio Streaming',
+        'camera': 'Phone Camera', 'microphone': 'Phone Microphone',
         'media': 'Phone Playback Controls', 'desktop_media': 'Laptop Playback Controls', 'sound': 'Device Volume',
-        'scrcpy': 'Phone Screen (scrcpy)', 'unlock': 'Wake and Unlock Phone', 'screen': 'Screen Sharing', 'remote_input': 'Remote Input', 'lock': 'Lock Phone', 'ringer': 'Phone Ringer and DND',
-        'clipboard': 'Automatic Clipboard Sync', 'notifications': 'Phone Notifications',
+        'scrcpy': 'Phone Screen (scrcpy)', 'apps': 'Phone Apps', 'unlock': 'Wake and Unlock Phone', 'screen': 'Screen Sharing', 'remote_input': 'Remote Input', 'lock': 'Lock Phone', 'ringer': 'Phone Ringer and DND',
+        'clipboard': 'Automatic Clipboard Sync', 'notifications': 'Phone Notifications', 'continuity': 'App Continuity',
         'notification_actions': 'Notification Actions', 'call_notifications': 'Unity Phone Status Bridge', 'call_control': 'Unity Phone Bridge',
         'samsung_routines': 'Samsung Routines', 'phone_connectivity': 'Phone Connections', 'hotspot': 'Internet Sharing',
         'media_artwork': 'Media Artwork'}
@@ -2612,6 +3008,7 @@ class App(Adw.Application):
                 ('stop-screen', lambda: self.main_window().stop_screen_sharing(), None),
                 ('refresh', lambda: self.main_window().changed(ROOT), '<primary>r'),
                 ('discover', self.discover, None),
+                ('wellbeing', self.open_wellbeing, None),
                 ('about', self.show_about, None)]:
             action = Gio.SimpleAction.new(name, None)
             action.connect('activate', lambda action, parameter, callback=callback: callback())
@@ -2695,7 +3092,7 @@ class App(Adw.Application):
 
     @staticmethod
     def valid_preference(key, value):
-        return (type(value) is bool if key in ('keep_running', 'show_status') else
+        return (type(value) is bool if key in ('keep_running', 'show_status', 'apps_screen_off') else
                 value in ('system', 'light', 'dark') if key == 'appearance' else
                 value in ('auto', 'lan', 'bluetooth') if key == 'audio_transport' else False)
 
@@ -2918,6 +3315,7 @@ class App(Adw.Application):
             win.indicator_status_switch.set_active(self.preferences['show_status'])
             win.appearance_combo.set_selected(['system', 'light', 'dark'].index(self.preferences['appearance']))
             win.audio_transport.set_selected(['auto', 'lan', 'bluetooth'].index(self.preferences['audio_transport']))
+            win.apps_screen_off.set_active(self.preferences['apps_screen_off'])
             win.desktop_preferences_updating = False
         self.lookup_action('ringer-mode').set_state(GLib.Variant('s', win.ringer_state.get('mode', '') if valid else ''))
         self.lookup_action('firefox-enabled').set_state(GLib.Variant('b', bool(valid and win.firefox_status.get('enabled'))))
@@ -2987,6 +3385,14 @@ class App(Adw.Application):
     def menu_separator(key):
         return dict(key=key, props={'type': 'separator'})
 
+    def open_wellbeing(self):
+        helper = Path(__file__).resolve().parents[2] / "libexec/unity/unityctl"
+        try:
+            Gio.Subprocess.new([str(helper), "launch-wellbeing"], Gio.SubprocessFlags.NONE)
+        except GLib.Error as error:
+            self.activate()
+            self.main_window().error(str(error))
+
     def desktop_menu_groups(self, win):
         path = (win.path or '') if win else ''
         def item(title, action=None, target=None, children=None, key=None):
@@ -2997,7 +3403,7 @@ class App(Adw.Application):
         sharing = [item('Send Files…', 'send-files'), item('Send a Link…', 'share-link'),
             item('Browse Phone Files', 'browse-files'), item('Open Last Received File', 'open-received-file'),
             item('Photos and Videos', 'page-photos'), item('Notifications', 'page-notifications')]
-        files = [item('Open Unity', 'show'), *sharing, separator('file-end'),
+        files = [item('Open Unity', 'show'), item('Unity WellBeing', 'wellbeing'), *sharing, separator('file-end'),
                  item('Pair a Phone…', 'discover'), item('Refresh', 'refresh'), item('Quit Unity', 'quit')]
         phones = [item(find, 'find-phone'), item('Lock Phone', 'lock-phone'), item('Unlock Phone', 'unlock-phone'), separator('phone-controls')]
         ringer = [item(title, 'ringer-mode', mode) for mode, title in [('normal', 'Ring'), ('vibrate', 'Vibrate'),

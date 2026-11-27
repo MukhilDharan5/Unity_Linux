@@ -2,6 +2,7 @@
 use anyhow::{bail, Result};
 use serde_json::Value;
 use unity_protocol::{Availability, Capability, MAX_TEXT};
+pub mod apps;
 pub mod audio;
 pub mod battery;
 pub mod browsing;
@@ -9,9 +10,11 @@ pub mod call_control;
 pub mod call_notifications;
 pub mod clipboard;
 pub mod connectivity;
+pub mod continuity;
 pub mod desktop_media;
 pub mod files;
 pub mod find;
+pub mod health;
 pub mod hotspot;
 pub mod lock;
 pub mod media;
@@ -19,8 +22,10 @@ pub mod network;
 pub mod notification_actions;
 pub mod notifications;
 pub mod pairing;
+pub mod peripherals;
 pub mod phone;
 pub mod phone_connectivity;
+pub mod phone_input;
 pub mod photos;
 pub mod previews;
 pub mod reconnect;
@@ -29,10 +34,12 @@ pub mod ringer;
 pub mod samsung_routines;
 pub mod scrcpy;
 pub mod screen;
+pub mod shell;
 pub mod sms;
 pub mod sound;
 pub mod unlock;
 pub mod urls;
+pub mod wellbeing;
 
 pub mod transfer;
 #[derive(Clone, Copy)]
@@ -56,6 +63,7 @@ pub fn registry() -> Vec<Box<dyn Plugin>> {
         Box::new(battery::Feature),
         Box::new(network::Feature),
         Box::new(connectivity::Feature),
+        Box::new(continuity::Feature),
         Box::new(notifications::Feature),
         Box::new(notification_actions::Feature),
         Box::new(sms::Feature),
@@ -63,6 +71,8 @@ pub fn registry() -> Vec<Box<dyn Plugin>> {
         Box::new(call_control::Feature),
         Box::new(clipboard::Feature),
         Box::new(files::Feature),
+        Box::new(health::Feature),
+        Box::new(wellbeing::Feature),
         Box::new(photos::Feature),
         Box::new(urls::Feature),
         Box::new(browsing::Feature),
@@ -71,16 +81,21 @@ pub fn registry() -> Vec<Box<dyn Plugin>> {
         Box::new(desktop_media::Feature),
         Box::new(previews::MediaArtworkFeature),
         Box::new(audio::Feature),
+        Box::new(phone_input::Feature("camera")),
+        Box::new(phone_input::Feature("microphone")),
         Box::new(lock::Feature),
         Box::new(ringer::Feature),
         Box::new(find::Feature),
         Box::new(remote_input::Feature),
         Box::new(screen::Feature),
         Box::new(scrcpy::Feature),
+        Box::new(apps::Feature),
         Box::new(unlock::Feature),
         Box::new(hotspot::Feature),
         Box::new(samsung_routines::Feature),
+        Box::new(shell::Feature),
         Box::new(phone_connectivity::Feature),
+        Box::new(peripherals::Feature),
     ]
 }
 pub fn plugin(id: &str) -> Option<Box<dyn Plugin>> {
@@ -252,8 +267,22 @@ pub fn validate_command(s: Spec, a: &str, v: &Value) -> Result<()> {
         ("files", "send") => {
             text(v, "path", 4096)?;
         }
-        ("photos", "get" | "copy") | ("browsing", "get") => {
+        ("photos", "get" | "copy" | "open" | "metadata") | ("browsing", "get") => {
             text(v, "id", 2048)?;
+        }
+        ("photos", "list") => {
+            if v.get("summary_only")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                bail!("invalid gallery summary flag")
+            }
+            for key in ["image_offset", "video_offset"] {
+                if v.get(key)
+                    .is_some_and(|value| value.as_u64().is_none_or(|n| n > 1_000_000))
+                {
+                    bail!("invalid gallery page offset")
+                }
+            }
         }
         ("photos", "preview") => {
             if !unity_protocol::valid_id(text(v, "id", 32)?) {
@@ -500,7 +529,7 @@ mod tests {
     }
     #[test]
     fn all_requirements_have_modules() {
-        assert_eq!(registry().len(), 30);
+        assert_eq!(registry().len(), 38);
         let mut ids = std::collections::HashSet::new();
         for p in registry() {
             assert!(ids.insert(p.spec().id));

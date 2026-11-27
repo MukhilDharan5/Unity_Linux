@@ -99,7 +99,12 @@ impl Engine {
         ensure!(
             challenge.uid == unsafe { libc::geteuid() }
                 && challenge.machine_id == unity_auth::machine_id()?
-                && challenge.computer_fingerprint == self.identity.fingerprint,
+                && (challenge.computer_fingerprint == self.identity().fingerprint
+                    || self
+                        .connection_metadata
+                        .lock()
+                        .await
+                        .accepts_identity(&challenge.computer_fingerprint)),
             "PAM request is for another computer/account"
         );
         let now = unity_auth::now()?;
@@ -225,6 +230,7 @@ mod tests {
             state.devices.insert(
                 device.clone(),
                 Device {
+                    bluetooth_control: false,
                     id: device.clone(),
                     name: "Phone".into(),
                     connected: true,
@@ -241,10 +247,14 @@ mod tests {
                     local_ip: None,
                     kind: unity_transport::Kind::Bluetooth,
                     network_info: false,
+                    connection_info: false,
+                    connection_revision: 0,
+                    peer_network: serde_json::Value::Null,
                     biometric_auth: true,
                     generation: "generation-a".into(),
                     started_at: 0,
                     tx,
+                    recovery_tx: mpsc::channel(4).0,
                     stop,
                 }]),
             );
@@ -252,7 +262,7 @@ mod tests {
         let challenge = Challenge {
             version: 1,
             machine_id: unity_auth::machine_id().unwrap(),
-            computer_fingerprint: engine.identity.fingerprint.clone(),
+            computer_fingerprint: engine.identity().fingerprint.clone(),
             computer: "Laptop".into(),
             uid: unsafe { libc::geteuid() },
             username: "fixture-user".into(),

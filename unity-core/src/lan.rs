@@ -175,8 +175,16 @@ impl Engine {
         let mut tick = interval(Duration::from_secs(5));
         loop {
             tokio::select! { _ = stop.changed() => break, _ = tick.tick() => {} }
+            self.refresh_identity();
             let local = addresses();
             let info = self.network_info_for(local.clone()).await;
+            let connection = match self.connection_snapshot().await {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not persist connection update; will retry");
+                    None
+                }
+            };
             let changed = info != previous;
             previous = info.clone();
             let state = self.state.lock().await;
@@ -193,7 +201,26 @@ impl Engine {
                     if local_address_removed(link.local_ip, &local) {
                         link.stop.send(true).ok();
                     }
-                    if changed && share_addresses && link.network_info && !*link.stop.borrow() {
+                    if link.connection_info && !*link.stop.borrow() {
+                        if let Some(snapshot) = &connection {
+                            if snapshot["revision"].as_u64() != Some(link.connection_revision) {
+                                // Retry until this exact authenticated link acknowledges the
+                                // durable snapshot. Queue pressure must not lose an update.
+                                link.recovery_tx
+                                    .try_send(Message::Event {
+                                        feature: crate::connection_sync::FEATURE.into(),
+                                        data: snapshot.clone(),
+                                    })
+                                    .ok();
+                            }
+                        }
+                    }
+                    if changed
+                        && share_addresses
+                        && link.network_info
+                        && !link.connection_info
+                        && !*link.stop.borrow()
+                    {
                         link.tx
                             .try_send(Message::Event {
                                 feature: "connectivity".into(),
@@ -211,7 +238,7 @@ impl Engine {
             if !local_peer(addr.ip(), &addresses()) {
                 continue;
             }
-            let Ok(permit) = self.limit.clone().try_acquire_owned() else {
+            let Ok(permit) = self.lan_limit.clone().try_acquire_owned() else {
                 continue;
             };
             let engine = self.clone();

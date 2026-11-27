@@ -2,6 +2,8 @@
 
 The optional [Firefox companion](firefox-companion.md) adds manager methods `FirefoxStatus() -> s` (JSON, read grant), `SetFirefoxEnabled(b)` (control grant) and `RestoreFirefoxContext(ss) -> s` (profile ID, context ID, returning a command ID; control grant). An empty context ID selects the last active checkpoint. `Changed` signals cover connection, summary and restore-result changes. Summaries are local and volatile; the enable flag persists.
 
+`org.unityconnect.AppBus1` uses the separate `apps` scope for updates and commands between apps on the same desktop. [Local app messaging](app-bus.md)
+
 Bus: **session bus**. Name: `org.unityconnect`. Root: `/org/unityconnect/Manager`. API interfaces end in `1`; compatible additions preserve these interfaces, breaking changes require a new numbered interface. The daemon publishes standard `Introspectable`, `Peer`, and `Properties` interfaces through zbus. Generated introspection XML is in `docs/api/`.
 
 Device paths: `/org/unityconnect/devices/d_<32-hex-ID>`. Operation paths: `/org/unityconnect/operations/o_<32-hex-ID>`. Returned device enumeration uses D-Bus object paths; feature methods currently return operation paths as strings. Operations are owned by the connection that created them. Keep that connection alive while waiting for the result.
@@ -18,6 +20,9 @@ The installed GTK launcher is the trusted CLI's `launch-gtk` command. It starts 
 | ListDevices | — | array of object paths; redacted public metadata |
 | StartDiscovery | u32 seconds | open explicit pairing window, 1..120 |
 | PairingInfo | — | JSON: fingerprint, port, pending id/name pairs, Bluetooth status/adapters; requires control |
+| NotificationCodeCopy | — | bool, whether automatic local code copying is enabled; requires read |
+| DesktopLocked | string desktop_id, string name | offer the focused desktop app to enabled peers; accepts calls from GNOME Shell |
+| SetNotificationCodeCopy | bool enabled | persist automatic local code copying for phone alerts; requires control |
 | ApprovePairing | string device_id, bool approve | approve/reject pending phone |
 | Unpair | string device_id | revoke credential and close live session |
 | RequestAccess | string name, array<string> scopes | requesting unique bus name |
@@ -81,3 +86,9 @@ This synchronous example is appropriate for a small terminal script. GUI clients
 Device1 `GetState` includes `media` (phone primary metadata plus optional native `players`) and `desktop_media` (`origin:"desktop",players`). Device1 `Execute("desktop_media", action, JSON)` targets a native laptop player locally using `session`, plus `track_id` and millisecond `position` for seeks. Existing connection, feature and control-grant checks apply. See [media synchronization](media-sync.md).
 
 Device1.GetState adds `sound` (phone volume) and `desktop_sound` (laptop output). Device1.Execute routes the `sound` feature by `source:phone|desktop`; volume is 0..100, mute is an absolute boolean, and laptop mutations require the current `output` ID. See [device volume](device-volume.md).
+
+### Control-only operation receipts
+
+`Operation1.GetStatus() -> s` returns an owned command receipt with `status`, `progress`, `error`, and a `result` object containing only `state` and `confirmed` when present. It requires the calling connection's control grant and operation ownership. This permits action clients to track completion without a broad read grant. Private result contents remain behind `GetState()` and its read grant.
+
+Unity Gallery uses `Device1.Execute("photos", action, JSON)` for lightweight paged `list`, viewport `preview`, selected `metadata`, temporary `open`, explicit permanent `get`, and temporary clipboard `copy`. `open` results include `{received_path,temporary:true}` only after a matching verified original. Cancelling a completed open operation deletes its private viewing file; cancelling metadata clears its result. The daemon also releases these resources on owner exit or loss of authorization/transport. The gallery must retain the creating D-Bus connection while viewing and cancel open/metadata when closing the item. See [gallery](gallery.md).

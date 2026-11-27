@@ -249,7 +249,8 @@ def expanded_checks(destination, app_path, indicator, click):
          (action_name, GLib.Variant('b', False), {}))
     assert win.client.features[-1] == (win.path, 'clipboard', False)
     saved = json.loads(app.preference_path.read_text())
-    assert saved == {'keep_running': True, 'show_status': True, 'appearance': 'system', 'audio_transport': 'lan'}
+    assert saved == {'keep_running': True, 'show_status': True, 'appearance': 'system',
+                     'audio_transport': 'lan', 'apps_screen_off': False}
     app.preferences = dict(app.DEFAULT_PREFERENCES); app.load_preferences(); app.sync_desktop()
     assert app.preferences == saved, 'Desktop settings survive a new load'
 

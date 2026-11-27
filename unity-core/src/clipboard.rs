@@ -1,11 +1,17 @@
 //! Daemon-owned clipboard sync, independent of GTK and notification services.
 use crate::Engine;
 use anyhow::{bail, Context, Result};
-use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::watch,
+    sync::{mpsc, watch, Mutex},
     time::timeout,
 };
 use unity_protocol::{Availability, Message, MAX_TEXT};
@@ -13,12 +19,17 @@ use unity_protocol::{Availability, Message, MAX_TEXT};
 pub(super) struct Backend {
     incoming: watch::Sender<Option<(String, String, String)>>,
     results: watch::Sender<(String, String, String, bool)>,
+    codes: mpsc::Sender<String>,
+    code_requests: Mutex<Option<mpsc::Receiver<String>>>,
 }
 impl Default for Backend {
     fn default() -> Self {
+        let (codes, code_requests) = mpsc::channel(16);
         Self {
             incoming: watch::channel(None).0,
             results: watch::channel((String::new(), String::new(), String::new(), false)).0,
+            codes,
+            code_requests: Mutex::new(Some(code_requests)),
         }
     }
 }
@@ -32,7 +43,13 @@ impl Backend {
         self.incoming
             .send_replace(Some((device.into(), generation.into(), text.into())));
     }
+    pub fn copy_code(&self, code: &str) -> bool {
+        self.codes.try_send(code.to_owned()).is_ok()
+    }
     pub async fn run(&self, engine: Arc<Engine>, mut stop: watch::Receiver<bool>) {
+        let Some(mut code_requests) = self.code_requests.lock().await.take() else {
+            return;
+        };
         let (local, mut changes) = watch::channel(None::<String>);
         let mut incoming = self.incoming.subscribe();
         let mut results = self.results.subscribe();
@@ -41,6 +58,7 @@ impl Backend {
         let mut current = None::<String>;
         let mut remote_source = None::<(String, String, String)>;
         let mut pending_write = None::<(String, String, String)>;
+        let mut private_codes = VecDeque::<[u8; 32]>::new();
         let mut next_write = tokio::time::Instant::now();
         let mut delivered = HashMap::<String, String>::new();
         let mut pending = HashMap::<String, (String, String, tokio::time::Instant)>::new();
@@ -50,6 +68,23 @@ impl Backend {
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,
+                request = code_requests.recv() => {
+                    let Some(mut code) = request else { break };
+                    while let Ok(newer) = code_requests.try_recv() { code = newer; }
+                    let digest = code_digest(&code);
+                    // Some clipboard bridges strip the sensitive MIME marker.
+                    // Remember recent writes before the selection can be observed.
+                    private_codes.retain(|old| old != &digest);
+                    private_codes.push_back(digest);
+                    if private_codes.len() > 16 { private_codes.pop_front(); }
+                    match copy_sensitive(&code).await {
+                        Ok(()) => {
+                            current = None; delivered.clear(); pending.clear();
+                            pending_write = None; remote_source = None;
+                        }
+                        Err(error) => tracing::debug!(%error, "Could not copy notification code"),
+                    }
+                },
                 result = incoming.changed() => {
                     if result.is_err() { break; }
                     let Some((device, generation, text)) = incoming.borrow_and_update().clone() else { continue; };
@@ -71,7 +106,8 @@ impl Backend {
                 },
                 result = changes.changed() => {
                     if result.is_err() { break; }
-                    let text = changes.borrow_and_update().clone();
+                    let text = changes.borrow_and_update().as_ref()
+                        .filter(|text| private_codes.is_empty() || !private_codes.contains(&code_digest(text))).cloned();
                     if text != current {
                         current = text; delivered.clear(); pending.clear(); pending_write = None;
                         if let Some((remote, device, generation)) = remote_source.as_ref() {
@@ -129,7 +165,9 @@ impl Backend {
                     }
                 }
             }
-            let Some(text) = current.as_ref() else {
+            let Some(text) = current.as_ref().filter(|text| {
+                private_codes.is_empty() || !private_codes.contains(&code_digest(text))
+            }) else {
                 continue;
             };
             let state = engine.state.lock().await;
@@ -208,6 +246,10 @@ impl Backend {
     }
 }
 
+fn code_digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
 // wl-paste invokes this directly (no shell). JSON lines frame arbitrary Unicode,
 // embedded newlines and empty text, while bounding clipboard data before reading it.
 const WATCH_TEXT: &str = r#"import json,os,sys
@@ -233,6 +275,9 @@ def changed(*args):
  global revision
  revision+=1
  current=revision
+ if clipboard.get_formats().contain_mime_type('x-kde-passwordManagerHint'):
+  print('null',flush=True)
+  return
  def received(clip,result):
   if current!=revision: return
   try: text=clip.read_text_finish(result)
@@ -476,6 +521,55 @@ pub(super) async fn copy(text: &str) -> Result<()> {
     };
     command.envs(environment);
     write(&mut command, text).await
+}
+
+async fn copy_sensitive(text: &str) -> Result<()> {
+    let environment = crate::desktop::environment().await;
+    if environment.contains_key("WAYLAND_DISPLAY") {
+        let result = write(
+            Command::new("wl-copy")
+                .args(["--sensitive", "--type", "text/plain;charset=utf-8"])
+                .envs(&environment),
+            text,
+        )
+        .await;
+        if result.is_ok() || !environment.contains_key("DISPLAY") {
+            return result;
+        }
+    }
+    if !environment.contains_key("DISPLAY") {
+        bail!("No graphical session is available for the clipboard")
+    }
+    let mut child = Command::new("python3")
+        .args(["-c", include_str!("sensitive_clipboard.py")])
+        .envs(&environment)
+        .env("GDK_BACKEND", "x11")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    timeout(Duration::from_secs(3), async {
+        let mut input = child.stdin.take().context("Clipboard input unavailable")?;
+        input.write_all(text.as_bytes()).await?;
+        input.shutdown().await?;
+        drop(input);
+        let mut ready = [0];
+        child
+            .stdout
+            .take()
+            .context("Clipboard status unavailable")?
+            .read_exact(&mut ready)
+            .await?;
+        anyhow::ensure!(ready == *b"1", "Could not own the clipboard");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Desktop clipboard write timed out")??;
+    tokio::spawn(async move {
+        child.wait().await.ok();
+    });
+    Ok(())
 }
 
 async fn write(command: &mut Command, text: &str) -> Result<()> {

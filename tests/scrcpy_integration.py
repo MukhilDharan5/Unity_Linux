@@ -14,10 +14,10 @@ import integration as h
 class ScrcpyIntegration(h.Integration):
     @classmethod
     def setUpClass(cls):
-        h.CAPS.extend({'id': f, 'status': 'available', 'reason': ''} for f in ('scrcpy', 'unlock'))
+        h.CAPS.extend({'id': f, 'status': 'available', 'reason': ''} for f in ('scrcpy', 'unlock', 'apps'))
         super().setUpClass()
         (cls.bin / 'scrcpy-bridge.py').write_text('''import argparse,json,socket,sys,threading
-p=argparse.ArgumentParser();p.add_argument('--device');p.add_argument('--port',type=int);p.add_argument('--control',action='store_true');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--device');p.add_argument('--port',type=int);p.add_argument('--control',action='store_true');p.add_argument('--app');p.add_argument('--screen-off',action='store_true');p.add_argument('--desktop',action='store_true');p.add_argument('--resizable',action='store_true');p.add_argument('--desktop-mode');a=p.parse_args()
 print(json.dumps({'type':'start','version':'5.0.1','scid':'1234abcd'}),flush=True)
 sockets=[]
 def close():
@@ -63,10 +63,11 @@ for t in threads:t.join()
         try: self.assertEqual(stream.recv(100), b'')
         except (ConnectionError, ssl.SSLError): pass
 
-    def start(self, control=True):
-        op = self.execute('scrcpy', 'start', {'control': control})
+    def start(self, control=True, **options):
+        op = self.execute('scrcpy', 'start', dict(options, control=control))
         command = self.command('scrcpy', 'start')
         self.assertEqual(command['data']['control'], control)
+        for field, value in options.items(): self.assertEqual(command['data'].get(field), value)
         streams = []
         for channel, name in enumerate(['video', 'control'] if control else ['video']):
             stream = self.tunnel(command, channel); streams.append(stream)
@@ -112,6 +113,45 @@ for t in threads:t.join()
         h.wait_for(lambda: self.scrcpy_state().get('state') not in ('starting', 'streaming'))
         with self.assertRaises(GLib.Error): self.execute('scrcpy', 'start')
         self.cli('feature', h.DEVICE, 'scrcpy')
+        # Apps are explicit request/reply data, with the same public access gate.
+        listing = self.execute('apps', 'list'); request = self.command('apps', 'list')
+        self.peer.send({'type':'result','id':request['id'],'ok':True,'data':{'apps':[{'name':'Settings','package':'com.android.settings'}]},'error':''})
+        h.wait_for(lambda:self.operation(listing)['status']=='completed')
+        self.assertEqual(self.operation(listing)['result']['apps'][0]['package'], 'com.android.settings')
+        command, streams = self.start(app='com.android.settings', screen_off=True, resizable=True)
+        self.assertEqual(self.scrcpy_state()['app'], 'com.android.settings')
+        self.assertTrue(self.scrcpy_state()['screen_off'])
+        # Independent app windows have isolated channel tokens and shutdown.
+        first_command, first_streams = command, streams
+        second_command, second_streams = self.start(app='org.example.reader', resizable=True)
+        self.assertEqual(self.scrcpy_state()['session_count'], 2)
+        with self.assertRaises(GLib.Error): self.execute('scrcpy', 'start', {'app':'org.example.reader'})
+        with self.assertRaises(GLib.Error): self.execute('scrcpy', 'start', {'desktop':True})
+        stop = self.execute('scrcpy', 'stop', {'session_id':first_command['id']})
+        h.wait_for(lambda:self.operation(stop)['status']=='completed')
+        for stream in first_streams: self.assert_closed(stream); stream.close()
+        h.wait_for(lambda:self.scrcpy_state()['session_count']==1)
+        self.assertEqual(self.scrcpy_state()['app'], 'org.example.reader')
+        command, streams = second_command, second_streams
+        # A fifth app is accepted; there is no application-count cap.
+        for number in range(3, 7):
+            _, extra_streams = self.start(app=f'org.example.extra{number}', resizable=True)
+            streams += extra_streams
+        self.assertEqual(self.scrcpy_state()['session_count'], 5)
+        # Revoking app access ends only virtual-app sharing and invalidates starts.
+        self.cli('feature', h.DEVICE, 'apps', '--disable')
+        for stream in streams: self.assert_closed(stream); stream.close()
+        h.wait_for(lambda: self.scrcpy_state().get('state') not in ('starting','streaming'))
+        with self.assertRaises(GLib.Error): self.execute('scrcpy', 'start', {'app':'com.android.settings'})
+        self.cli('feature', h.DEVICE, 'apps')
+        command, streams = self.start(desktop=True, desktop_mode='samsung_dex', resizable=True)
+        self.assertTrue(self.scrcpy_state()['desktop'])
+        self.assertTrue(self.scrcpy_state()['resizable'])
+        self.cli('feature', h.DEVICE, 'apps', '--disable')
+        for stream in streams: self.assert_closed(stream); stream.close()
+        h.wait_for(lambda: self.scrcpy_state().get('state') not in ('starting','streaming'))
+        with self.assertRaises(GLib.Error): self.execute('scrcpy', 'start', {'desktop':True})
+        self.cli('feature', h.DEVICE, 'apps')
         command, streams = self.start()
         self.peer.send({'type': 'capabilities', 'capabilities': [c for c in h.CAPS if c['id'] != 'scrcpy']})
         for stream in streams: self.assert_closed(stream); stream.close()

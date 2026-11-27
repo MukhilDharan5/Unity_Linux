@@ -5,6 +5,10 @@ Part of [Unity](https://github.com/MukhilDharan5/Unity). This is an independent 
 
 The current companion is **Unity 0.1.42**, using the original application name/package. Install **Unity Phone 1.0.1** for its approved signer, set Unity Phone as the default Phone app and enable companion access. The Fedora client consumes complete Phone call state/events via Unity and refreshes visible history/contact searches after provider changes. [Calling setup](docs/telephony.md).
 
+Companion **0.1.55** adds dynamically resizing app windows, **Android desktop** and a separate **Samsung DeX (experimental)** option in Overview and Apps. The phone desktop includes an app launcher, a recent-app dock and floating windows on supported phones. [Desktop mode and resizing](docs/scrcpy.md#scrcpy-desktop-modes).
+
+The **Apps** tab, with companion **0.1.53**, shows a searchable grid of phone launcher apps with their icons. Click an app to open it in a separate phone virtual display streamed by scrcpy. It supports saved-keyring automatic unlock and **Keep phone display off**. Enable **Phone apps**, **Phone screen and control (scrcpy)** and Shizuku on Android; see [phone apps setup](docs/scrcpy.md#phone-apps-in-a-virtual-display).
+
 Companion **0.1.39** fixes scrcpy closing shortly after startup. **Open scrcpy** now runs the saved-credential unlock command first when remote unlock is enabled, then starts sharing. The upstream icon assets are included in Linux installs.
 
 Companion **0.1.38** makes scrcpy the main phone-sharing action in both apps and the Linux menu. [Automatic phone unlock](docs/scrcpy.md#wake-and-unlock) can use a PIN/password saved locally in your desktop keyring. Run `unityctl unlock-setup DEVICE_ID` once, then `unityctl unlock DEVICE_ID`.
@@ -20,7 +24,7 @@ Unity exports matching action menus for Orbit Global Menu and a GNOME AppIndicat
 
 Companion Preview **0.1.35** adds a [Connectivity tab](docs/connectivity.md) with observed phone Mobile Hotspot state, phone-reported connected Bluetooth devices, and Samsung routine switches for Mobile Hotspot and disconnecting an exact device. Enable Phone connectivity and Nearby devices on Android, then configure the matching routine keywords.
 
-The latest update adds original photo/video dragging from gallery tiles and exports enabled phone playback to desktop MPRIS/Now Playing, including player controls and high-quality cover art. Install companion Preview **0.1.31** for improved phone artwork selection. See [gallery dragging](docs/gallery.md) and [native media controls](docs/media-sync.md).
+An earlier update added original photo/video dragging from the former gallery tiles and exports enabled phone playback to desktop MPRIS/Now Playing, including player controls and high-quality cover art. Install companion Preview **0.1.31** for improved phone artwork selection. See [gallery dragging](docs/gallery.md) and [native media controls](docs/media-sync.md).
 
 The latest Linux update checks the file-opening portal's actual response and falls back to Gio on failure, fixing received-item notification taps. Both main panes use flat libadwaita toolbars: their titlebars inherit each pane's GNOME theme background and have no horizontal divider. Companion Preview **0.1.30** also remembers Wi-Fi trust choices and fixes Android receipt actions.
 
@@ -44,6 +48,8 @@ unity-screen/      consent-based portal/PipeWire capture helper
 unity-firefox/     local Firefox native-messaging bridge to unityd
 ```
 
+Unity’s Photos view has moved to **Unity Gallery**, a dedicated libadwaita app with viewport-only thumbnails, on-click information and temporary full-resolution viewing. Only Download keeps originals permanently; Copy uses temporary clipboard storage. Install it with `python3 scripts/install.py --component gallery` (source in the sibling `Unity_Gallery/`). Update the daemon and Android companion together. See [gallery behavior and limits](docs/gallery.md).
+
 ## Build and install on Fedora
 
 Run these commands from `Unity_Linux/`:
@@ -66,9 +72,11 @@ The daemon's state needs a Linux filesystem that enforces ownership and permissi
 
 ## Documentation
 
+- [Automatic connection recovery and TLS certificate changes](docs/connection-recovery.md)
 - [Build and dependencies](docs/build.md)
 - [Architecture](docs/architecture.md)
 - [Public D-Bus API](docs/dbus-api.md)
+- [Local Unity app messaging API](docs/app-bus.md)
 - [Wire protocol](docs/protocol.md)
 - [Security and permissions](docs/security.md)
 - [Feature matrix](docs/features.md)
@@ -83,7 +91,7 @@ See [Unity](https://github.com/MukhilDharan5/Unity) for the project overview and
 
 [Screen sharing and device locking](docs/screen-and-lock.md) are available in both directions with companion 0.1.4+. Use Remote Control on Linux and Overview/Sharing on Android.
 
-Drop one or more files onto any Unity page or the phone screen viewer to open Files → Send to device with those files selected. Choose the destination using the sidebar device selector, then click Send to device. Selection remains available while disconnected or after a failed transfer. Any file type is accepted up to 64 MiB per file; compress folders before sending. With companion 0.1.5+, received files are saved in the phone’s Downloads/Unity folder after integrity verification.
+Drop one or more files onto any Unity page or the phone screen viewer to open Files → Send to device with those files selected. Choose the destination using the sidebar device selector, then click Send to device. Selection remains available while disconnected or after a failed transfer. Any file type is accepted with no fixed file-size limit; compress folders before sending. With companion 0.1.5+, received files are saved in the phone’s Downloads/Unity folder after integrity verification.
 
 Phone sound (ringer / DND) is in Media. Phone Mobile Hotspot, connected Bluetooth devices and internet-sharing requests are in Connectivity.
 
@@ -100,3 +108,5 @@ The KDE desktop update supports [starting directly from the phone](docs/screen-a
 [Phone as main display](docs/screen-and-lock.md), with companion **0.1.23**, uses a temporary portal virtual monitor and OS output configuration on GNOME/KDE to disable the laptop panel while keeping the phone’s desktop live. Stopping restores the saved layout. The Android viewer supports landscape and portrait with an explicit Rotate control.
 
 Companion **0.1.24** adds [phone as extended display](docs/screen-and-lock.md#phone-as-an-extended-display). It creates a separate monitor beside the laptop, keeps the laptop screen on and preserves the primary monitor. Select the option from either app; phone touch/keyboard control is optional when starting from Linux.
+
+Phone camera and microphone can now be selected by other Linux apps as native input devices. Enable the matching Android features and see [phone input setup](docs/phone-inputs.md).

@@ -35,6 +35,15 @@ enum Command {
         #[arg(long)]
         background: bool,
     },
+    /// Open Unity Gallery with access granted only to its verified child process.
+    LaunchGallery {
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Open Unity Health with access granted only to its verified child process.
+    LaunchHealth,
+    /// Open Unity WellBeing, with screen time and the merged health viewer.
+    LaunchWellbeing,
     List,
     Status {
         device: String,
@@ -88,6 +97,11 @@ enum Command {
         device: String,
         #[arg(long)]
         view_only: bool,
+    },
+    /// Open a phone app in its own resizable desktop window.
+    PhoneApp {
+        device: String,
+        package: String,
     },
     /// Wake the phone and request keyguard dismissal; a secure lock may require credentials.
     Unlock {
@@ -170,6 +184,30 @@ async fn main() -> Result<()> {
                 println!("{id}");
             }
         },
+        Command::LaunchGallery { device } => {
+            if let Some(device) = &device {
+                anyhow::ensure!(
+                    device.len() == 32
+                        && device
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                    "invalid device ID"
+                );
+            }
+            gtk_launcher::launch(
+                &bus,
+                &manager,
+                Some(("unity-gallery", device.as_deref().unwrap_or(""))),
+                None,
+            )
+            .await?;
+        }
+        Command::LaunchWellbeing => {
+            gtk_launcher::launch(&bus, &manager, Some(("unity-wellbeing", "")), None).await?;
+        }
+        Command::LaunchHealth => {
+            gtk_launcher::launch(&bus, &manager, Some(("unity-health", "")), None).await?;
+        }
         Command::LaunchGtk {
             unity_phone,
             open_messages,
@@ -207,12 +245,30 @@ async fn main() -> Result<()> {
         }
         Command::LaunchMessages { device, recipient } => {
             if let Some(device) = &device {
-                anyhow::ensure!(device.len() == 32 && device.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "invalid device ID");
+                anyhow::ensure!(
+                    device.len() == 32
+                        && device
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                    "invalid device ID"
+                );
             }
             if let Some(number) = &recipient {
-                anyhow::ensure!(number.len() <= 64 && number.bytes().all(|c| c.is_ascii_digit() || b"+ ().-".contains(&c)), "invalid SMS recipient");
+                anyhow::ensure!(
+                    number.len() <= 64
+                        && number
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || b"+ ().-".contains(&c)),
+                    "invalid SMS recipient"
+                );
             }
-            gtk_launcher::launch(&bus, &manager, Some(("unity-messages", device.as_deref().unwrap_or(""))), recipient.as_deref()).await?
+            gtk_launcher::launch(
+                &bus,
+                &manager,
+                Some(("unity-messages", device.as_deref().unwrap_or(""))),
+                recipient.as_deref(),
+            )
+            .await?
         }
         Command::LaunchPhone { device, background } => {
             if let Some(device) = &device {
@@ -333,6 +389,26 @@ async fn main() -> Result<()> {
             )
             .await?
         }
+        Command::PhoneApp { device, package } => {
+            let p = device_proxy(&bus, &device).await?;
+            // A disabled unlock feature may fail while an already-unlocked phone
+            // can still open apps. Android performs the final keyguard check.
+            let _ = tokio::process::Command::new(std::env::current_exe()?)
+                .arg("unlock")
+                .arg(&device)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            execute(
+                &bus,
+                &p,
+                "scrcpy",
+                "start",
+                &serde_json::json!({"app":package,"control":true,"resizable":true}).to_string(),
+            )
+            .await?
+        }
         Command::Mirror { device, view_only } => {
             let p = device_proxy(&bus, &device).await?;
             execute(
@@ -431,12 +507,11 @@ async fn execute(
     let op = zbus::Proxy::new(bus, BUS, path, "org.unityconnect.Operation1").await?;
     // Subscribe before reading state so a completion signal cannot be missed.
     let mut changes = op.receive_signal("Changed").await?;
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(if feature == "files" && action == "send" {
-            900
-        } else {
-            65
-        });
+    let transfer = matches!(
+        (feature, action),
+        ("files", "send") | ("photos", "get" | "copy" | "open") | ("browsing", "get")
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(65);
     loop {
         let s: String = op.call("GetState", &()).await?;
         let v: Value = serde_json::from_str(&s)?;
@@ -447,10 +522,12 @@ async fn execute(
             };
             break;
         }
-        if tokio::time::timeout_at(deadline, changes.next())
-            .await?
-            .is_none()
-        {
+        let change = if transfer {
+            changes.next().await
+        } else {
+            tokio::time::timeout_at(deadline, changes.next()).await?
+        };
+        if change.is_none() {
             anyhow::bail!("operation signal stream closed")
         }
     }

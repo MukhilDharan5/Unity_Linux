@@ -57,6 +57,9 @@
       <arg name="feature" type="s" direction="in" />
       <arg name="enabled" type="b" direction="in" />
     </method>
+    <method name="SetBluetoothControl">
+      <arg name="enabled" type="b" direction="in" />
+    </method>
     <signal name="StateChanged">
     </signal>
     <property name="CapabilitiesJson" type="s" access="read" />

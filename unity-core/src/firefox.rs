@@ -61,6 +61,23 @@ impl Backend {
         let state = self.state.lock().await;
         json!({"enabled":state.enabled,"error":state.error,"profiles":state.profiles.iter().map(|(id,p)|json!({"id":id,"summary":p.summary,"last_result":p.result})).collect::<Vec<_>>()})
     }
+    pub(super) async fn active_page(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        if !state.enabled || state.profiles.len() != 1 {
+            return None;
+        }
+        let summary = &state.profiles.values().next()?.summary;
+        if summary["tracking"] != true {
+            return None;
+        }
+        let id = summary["activeId"].as_str()?;
+        summary["contexts"]
+            .as_array()?
+            .iter()
+            .find(|page| page["id"] == id && page["closed"] == false)?["url"]
+            .as_str()
+            .map(str::to_owned)
+    }
     pub async fn set_enabled(&self, enabled: bool) -> Result<()> {
         let mut state = self.state.lock().await;
         if enabled && !state.error.is_empty() {

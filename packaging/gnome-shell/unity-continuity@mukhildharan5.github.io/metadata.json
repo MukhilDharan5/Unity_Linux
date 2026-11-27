@@ -1,0 +1,7 @@
+{
+  "uuid": "unity-continuity@mukhildharan5.github.io",
+  "name": "Unity App Continuity & WellBeing",
+  "description": "Continue apps on paired devices and report focused-app time to the optional Unity WellBeing recorder.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "session-modes": ["user", "unlock-dialog"]
+}

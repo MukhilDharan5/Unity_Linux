@@ -9,6 +9,8 @@ use std::{
 use tokio::sync::Mutex;
 use unity_core::Engine;
 use zbus::{interface, message::Header, Connection};
+mod app_bus;
+
 pub const BUS: &str = "org.unityconnect";
 pub const ROOT: &str = "/org/unityconnect/Manager";
 pub fn device_path(id: &str) -> String {
@@ -25,6 +27,8 @@ pub enum Error {
     Disconnected(String),
     Unsupported(String),
     Failed(String),
+    Busy(String),
+    TimedOut(String),
     #[zbus(error)]
     ZBus(zbus::Error),
 }
@@ -65,6 +69,11 @@ struct Grant {
     scopes: Vec<String>,
     approved: bool,
 }
+impl Grant {
+    fn allows(&self, scope: &str) -> bool {
+        self.approved && self.scopes.iter().any(|s| s == scope)
+    }
+}
 fn requested_grant(previous: Option<&Grant>, name: &str, scopes: Vec<String>) -> Grant {
     let approved = previous.is_some_and(|g| {
         g.approved && g.name == name && scopes.iter().all(|scope| g.scopes.contains(scope))
@@ -75,9 +84,27 @@ fn requested_grant(previous: Option<&Grant>, name: &str, scopes: Vec<String>) ->
         approved,
     }
 }
+#[derive(Default)]
+struct AccessState {
+    clients: BTreeMap<String, Grant>,
+    // Change grants and remove their app registrations under the same lock.
+    apps: app_bus::Apps,
+}
+impl AccessState {
+    fn require(&self, name: &str, scope: &str) -> Result<&Grant, Error> {
+        self.clients
+            .get(name)
+            .filter(|grant| grant.allows(scope))
+            .ok_or_else(|| {
+                Error::NotAuthorized(format!(
+                    "Request access and approve this client with unityctl authorize {name}"
+                ))
+            })
+    }
+}
 struct Access {
     bus: OnceLock<Connection>,
-    clients: Mutex<BTreeMap<String, Grant>>,
+    state: Mutex<AccessState>,
     control_exe: std::path::PathBuf,
 }
 impl Access {
@@ -88,7 +115,7 @@ impl Access {
             .join("unityctl");
         Ok(Arc::new(Self {
             bus: OnceLock::new(),
-            clients: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(AccessState::default()),
             control_exe: path,
         }))
     }
@@ -126,21 +153,10 @@ impl Access {
     }
     async fn require(&self, h: &Header<'_>, scope: &str) -> Result<String, Error> {
         let name = sender(h)?;
-        if self.trusted(&name).await? {
-            return Ok(name);
-        };
-        if self
-            .clients
-            .lock()
-            .await
-            .get(&name)
-            .is_some_and(|g| g.approved && g.scopes.iter().any(|s| s == scope))
-        {
-            return Ok(name);
+        if !self.trusted(&name).await? {
+            self.state.lock().await.require(&name, scope)?;
         }
-        Err(Error::NotAuthorized(format!(
-            "Request access and approve this client with unityctl authorize {name}"
-        )))
+        Ok(name)
     }
 }
 #[derive(Clone)]
@@ -227,11 +243,85 @@ impl Manager {
     }
     async fn pairing_info(&self, #[zbus(header)] h: Header<'_>) -> Result<String, Error> {
         self.access.require(&h, "control").await?;
-        Ok(json!({"fingerprint":self.engine.identity.fingerprint,"port":self.engine.port,"pending":self.engine.pending_pairs().await,"bluetooth":self.engine.bluetooth_info().await,"network":self.engine.network_info().await}).to_string())
+        Ok(json!({"fingerprint":self.engine.identity().fingerprint,"port":self.engine.port,"pending":self.engine.pending_pairs().await,"bluetooth":self.engine.bluetooth_info().await,"network":self.engine.network_info().await}).to_string())
     }
     async fn firefox_status(&self, #[zbus(header)] h: Header<'_>) -> Result<String, Error> {
         self.access.require(&h, "read").await?;
         Ok(self.engine.firefox_status().await.to_string())
+    }
+    async fn notification_code_copy(&self, #[zbus(header)] h: Header<'_>) -> Result<bool, Error> {
+        self.access.require(&h, "read").await?;
+        Ok(self.engine.notification_code_copy().await)
+    }
+    async fn desktop_locked(
+        &self,
+        desktop_id: &str,
+        name: &str,
+        #[zbus(header)] h: Header<'_>,
+    ) -> Result<(), Error> {
+        let proxy = zbus::fdo::DBusProxy::new(self.access.bus()).await?;
+        let shell = proxy
+            .get_name_owner("org.gnome.Shell".try_into().unwrap())
+            .await
+            .ok();
+        if shell.as_ref().map(|s| s.as_str()) != h.sender().map(|s| s.as_str()) || shell.is_none() {
+            return Err(Error::NotAuthorized(
+                "App continuity lock reports come from GNOME Shell".into(),
+            ));
+        }
+        self.engine
+            .desktop_locked(desktop_id, name)
+            .await
+            .map_err(err)
+    }
+    async fn set_notification_code_copy(
+        &self,
+        enabled: bool,
+        #[zbus(header)] h: Header<'_>,
+    ) -> Result<(), Error> {
+        self.access.require(&h, "control").await?;
+        self.engine
+            .set_notification_code_copy(enabled)
+            .await
+            .map_err(err)
+    }
+    async fn get_peripherals(&self, #[zbus(header)] h: Header<'_>) -> Result<String, Error> {
+        self.access.require(&h, "read").await?;
+        Ok(unity_core::peripherals::snapshot(true, true)
+            .await
+            .to_string())
+    }
+    async fn set_headset_mode(
+        &self,
+        id: &str,
+        mode: &str,
+        #[zbus(header)] h: Header<'_>,
+    ) -> Result<(), Error> {
+        self.access.require(&h, "control").await?;
+        unity_core::peripherals::control("headset_mode", &json!({"id":id,"mode":mode}))
+            .await
+            .map_err(err)
+    }
+    async fn control_peripherals(
+        &self,
+        action: &str,
+        payload_json: &str,
+        #[zbus(header)] h: Header<'_>,
+    ) -> Result<String, Error> {
+        self.access.require(&h, "control").await?;
+        if payload_json.len() > unity_protocol::MAX_TEXT {
+            return Err(Error::InvalidArgument(
+                "Bluetooth request is too large".into(),
+            ));
+        }
+        let data = serde_json::from_str(payload_json)
+            .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+        unity_core::peripherals::control(action, &data)
+            .await
+            .map_err(err)?;
+        Ok(unity_core::peripherals::snapshot(true, true)
+            .await
+            .to_string())
     }
     async fn set_firefox_enabled(
         &self,
@@ -280,20 +370,26 @@ impl Manager {
             || scopes.is_empty()
             || scopes
                 .iter()
-                .any(|s| !matches!(s.as_str(), "read" | "control"))
+                .any(|s| !matches!(s.as_str(), "read" | "control" | app_bus::SCOPE))
         {
             return Err(Error::InvalidArgument(
-                "Invalid name or scopes (read, control)".into(),
+                "Invalid name or scopes (read, control, apps)".into(),
             ));
         }
+        if scopes.iter().any(|s| s == app_bus::SCOPE) {
+            app_bus::validate_app_id(name)?;
+        }
         let client = sender(&h)?;
-        let mut clients = self.access.clients.lock().await;
-        if clients.len() >= 128 && !clients.contains_key(&client) {
+        let mut state = self.access.state.lock().await;
+        if state.clients.len() >= 128 && !state.clients.contains_key(&client) {
             return Err(Error::Failed("Client request limit reached".into()));
         };
-        let grant = requested_grant(clients.get(&client), name, scopes);
-        clients.insert(client.clone(), grant);
-        drop(clients);
+        let grant = requested_grant(state.clients.get(&client), name, scopes);
+        if !grant.allows(app_bus::SCOPE) {
+            state.apps.remove(&client);
+        }
+        state.clients.insert(client.clone(), grant);
+        drop(state);
         self.access
             .bus()
             .emit_signal(
@@ -308,8 +404,8 @@ impl Manager {
     }
     async fn get_access_status(&self, #[zbus(header)] h: Header<'_>) -> Result<String, Error> {
         let client = sender(&h)?;
-        let clients = self.access.clients.lock().await;
-        Ok(match clients.get(&client) {
+        let state = self.access.state.lock().await;
+        Ok(match state.clients.get(&client) {
             Some(g) => json!({"requested":true,"approved":g.approved,"scopes":g.scopes}),
             None => json!({"requested":false,"approved":false,"scopes":[]}),
         }
@@ -321,7 +417,8 @@ impl Manager {
                 "Only the trusted unityctl executable can approve clients".into(),
             ));
         }
-        Ok(json!(self.access.clients.lock().await.iter().map(|(bus,g)|json!({"bus_name":bus,"name":g.name,"scopes":g.scopes,"approved":g.approved})).collect::<Vec<_>>()).to_string())
+        let state = self.access.state.lock().await;
+        Ok(json!(state.clients.iter().map(|(bus,g)|json!({"bus_name":bus,"name":g.name,"scopes":g.scopes,"approved":g.approved})).collect::<Vec<_>>()).to_string())
     }
     async fn approve_access(
         &self,
@@ -334,12 +431,19 @@ impl Manager {
                 "Only the trusted unityctl executable can approve clients".into(),
             ));
         }
-        let mut clients = self.access.clients.lock().await;
-        let g = clients
+        let mut state = self.access.state.lock().await;
+        let g = state
+            .clients
             .get_mut(client)
             .ok_or_else(|| Error::InvalidArgument("Unknown client request".into()))?;
         g.approved = approve;
-        drop(clients);
+        if !approve {
+            state.apps.remove(client);
+        }
+        drop(state);
+        if !approve {
+            self.engine.release_gallery_owner(client).await;
+        }
         self.engine.changed.send(String::new()).ok();
         Ok(())
     }
@@ -464,6 +568,18 @@ impl Device {
             .await
             .map_err(err)
     }
+    async fn set_bluetooth_control(
+        &self,
+        enabled: bool,
+        #[zbus(header)] h: Header<'_>,
+    ) -> Result<(), Error> {
+        self.0.access.require(&h, "control").await?;
+        self.0
+            .engine
+            .set_bluetooth_control(&self.0.id, enabled)
+            .await
+            .map_err(err)
+    }
     #[zbus(signal)]
     async fn state_changed(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
 }
@@ -478,6 +594,40 @@ impl Operation {
         let owner = self.access.require(&h, "read").await?;
         serde_json::to_string(&self.engine.operation(&self.id, &owner).await.map_err(err)?)
             .map_err(|e| Error::Failed(e.to_string()))
+    }
+    async fn get_status(&self, #[zbus(header)] h: Header<'_>) -> Result<String, Error> {
+        let owner = self.access.require(&h, "control").await?;
+        let operation = self.engine.operation(&self.id, &owner).await.map_err(err)?;
+        let mut result = serde_json::Map::new();
+        if let Some(state) = operation.result.get("state").and_then(Value::as_str) {
+            result.insert(
+                "state".into(),
+                Value::String(state.chars().take(64).collect()),
+            );
+        }
+        if let Some(confirmed) = operation.result.get("confirmed").and_then(Value::as_bool) {
+            result.insert("confirmed".into(), Value::Bool(confirmed));
+        }
+        if operation.feature == "shell" {
+            if let Some(code) = operation.result.get("exit_code").and_then(Value::as_i64) {
+                result.insert("exit_code".into(), json!(code));
+            }
+            for key in ["stdout", "stderr"] {
+                if let Some(output) = operation.result.get(key).and_then(Value::as_str) {
+                    result.insert(
+                        key.into(),
+                        Value::String(output.chars().take(8192).collect()),
+                    );
+                }
+            }
+            for key in ["truncated", "timed_out"] {
+                if let Some(value) = operation.result.get(key).and_then(Value::as_bool) {
+                    result.insert(key.into(), Value::Bool(value));
+                }
+            }
+        }
+        Ok(json!({"status": operation.status, "progress": operation.progress,
+            "result": result, "error": operation.error.chars().filter(|c| !c.is_control()).take(256).collect::<String>()}).to_string())
     }
     async fn cancel(&self, #[zbus(header)] h: Header<'_>) -> Result<(), Error> {
         let owner = self.access.require(&h, "control").await?;
@@ -886,38 +1036,47 @@ async fn register_device(engine: Arc<Engine>, access: Arc<Access>, id: String) -
 }
 pub async fn serve(engine: Arc<Engine>) -> Result<Connection> {
     let access = Access::new()?;
-    let bus = zbus::connection::Builder::session()?
-        .name(BUS)?
-        .serve_at(
+    let bus = Connection::session().await?;
+    access
+        .bus
+        .set(bus.clone())
+        .map_err(|_| anyhow::anyhow!("bus already initialized"))?;
+    // Install cleanup before clients can register through the public bus name.
+    let proxy = zbus::fdo::DBusProxy::new(&bus).await?;
+    let mut stream = proxy.receive_name_owner_changed().await?;
+    let cleanup = access.clone();
+    let cleanup_engine = engine.clone();
+    tokio::spawn(async move {
+        while let Some(change) = stream.next().await {
+            if let Ok(args) = change.args() {
+                let name = args.name().as_str();
+                if name.starts_with(':') && args.new_owner().is_none() {
+                    let mut state = cleanup.state.lock().await;
+                    state.clients.remove(name);
+                    state.apps.remove(name);
+                    drop(state);
+                    cleanup_engine.release_gallery_owner(name).await;
+                }
+            }
+        }
+    });
+    let server = bus.object_server();
+    server
+        .at(
             ROOT,
             Manager {
                 engine: engine.clone(),
                 access: access.clone(),
             },
-        )?
-        .build()
+        )
         .await?;
-    access
-        .bus
-        .set(bus.clone())
-        .map_err(|_| anyhow::anyhow!("bus already initialized"))?;
+    server
+        .at(app_bus::PATH, app_bus::AppBus(access.clone()))
+        .await?;
     for d in engine.devices().await {
         register_device(engine.clone(), access.clone(), d.id).await?;
     }
-    let cleanup = access.clone();
-    tokio::spawn(async move {
-        if let Ok(proxy) = zbus::fdo::DBusProxy::new(cleanup.bus()).await {
-            if let Ok(mut stream) = proxy.receive_name_owner_changed().await {
-                while let Some(change) = stream.next().await {
-                    if let Ok(args) = change.args() {
-                        if args.name().as_str().starts_with(':') && args.new_owner().is_none() {
-                            cleanup.clients.lock().await.remove(args.name().as_str());
-                        }
-                    }
-                }
-            }
-        }
-    });
+    bus.request_name(BUS).await?;
     let connection = bus.clone();
     let mut frames = engine.screen_changed.subscribe();
     let frame_bus = bus.clone();

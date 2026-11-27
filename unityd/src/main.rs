@@ -28,6 +28,7 @@ async fn main() -> Result<()> {
         a.port,
     )?;
     let _bus = unity_ipc::serve(engine.clone()).await?;
+    engine.recover_gallery()?;
     engine.start_firefox().await;
     engine.start_authentication().await;
     tracing::info!(
@@ -39,6 +40,7 @@ async fn main() -> Result<()> {
     engine.shutdown_screens().await;
     engine.shutdown_scrcpy().await;
     engine.shutdown_audio().await;
+    engine.shutdown_inputs().await;
     Ok(())
 }
 async fn terminate() {

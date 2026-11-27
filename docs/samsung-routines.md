@@ -20,9 +20,22 @@ Companion **0.1.35** posts fixed and device-address-scoped notification keywords
 
 The Bluetooth device is selected in the Samsung routine on the phone. Each connected-device switch uses a separate address-scoped keyword and revalidates that the address is still connected. Enable **Features → Phone connectivity**, allow Nearby devices and open **Connected Bluetooth devices** on the phone to see the keywords. The older generic disconnect action still targets the single device selected in its own Samsung routine. No Bluetooth scan is used.
 
-Samsung supplies the privileged actions; Unity only posts notifications. The result means **trigger sent**, with `confirmed:false`; it does not confirm that a routine exists, ran, changed the hotspot, or disconnected the selected device. The ordinary **Phone internet sharing → Request** settings prompt remains available separately.
+On Android 16 or newer, Unity can request hotspot changes directly from Android when Shizuku is running in shell mode and Unity already has its permission. Keep the **Samsung Routines** feature enabled in Unity. The direct request skips Samsung's notification queue and keeps the phone's existing hotspot configuration. Without the direct connection, Unity posts the configured Samsung keyword. Bluetooth disconnects continue to use Samsung Routines. The ordinary **Phone internet sharing → Request** settings prompt remains available separately.
+
+If the keyword notification appears but an enabled routine never runs, check
+Samsung **Settings → Apps → Special access → Notification access → Modes and
+Routines**. Turn its existing access off and back on to reconnect Samsung's
+notification listener, then retry the Unity command. This repaired both hotspot
+actions on a Galaxy M35 running Android 17; the routine conditions and actions
+did not need changes.
 
 Turning off a hotspot or disconnecting the computer's Bluetooth device can remove a Unity transport. Use the other connection where available. Unity's existing reconnect behavior still applies if the selected Bluetooth device is the computer.
+
+## Hotspot offer after internet loss
+
+When NetworkManager reports that the laptop has no internet, Unity offers **Turn On Hotspot** and **Cancel**, including when Unity starts offline. It shows one prompt per outage when a paired Samsung phone has Routines enabled and a live Unity Bluetooth connection. When NetworkManager connectivity checks are enabled, Unity requests a fresh check about every 15 seconds while this phone is available and the laptop still has a default route. This catches internet loss even when Wi-Fi stays connected. Unity skips the offer when the phone reports its hotspot is already on. The prompt works while the Unity window is closed.
+
+**Turn On Hotspot** sends the hotspot request to the named phone over Bluetooth. The option expires after a minute or when internet returns or the Bluetooth link drops. Connect to the hotspot through the laptop’s usual Wi-Fi controls or a saved auto-connect profile.
 
 ## Commands
 
@@ -35,7 +48,7 @@ unityctl run DEVICE_ID samsung_routines disconnect_bluetooth
 unityctl run DEVICE_ID samsung_routines disconnect_bluetooth_device '{"address":"11:22:33:44:55:66"}'
 ```
 
-Commands take an empty JSON object except `disconnect_bluetooth_device`, which requires exactly one `address`. Responses contain `state:"trigger_sent"`, the exact `keyword`, `confirmed:false`, and an explanation. Unsupported actions and malformed payloads fail. Identical replayed request IDs use Unity's existing cached result across both transports and do not post again; a new request ID creates a fresh notification even for the same action. Connection notifications use a separate channel and identity.
+Commands take an empty JSON object except `disconnect_bluetooth_device`, which requires exactly one `address`. A direct hotspot response contains `state:"tethering_requested"`. A Samsung notification response contains `state:"trigger_sent"` and the exact `keyword`. Both responses have `confirmed:false`. The hotspot state reported by the phone indicates when tethering actually changes. Unsupported actions and malformed payloads fail. Identical replayed request IDs use Unity's existing cached result across both transports and do not post again; a new routine request ID creates a fresh notification even for the same action. Connection notifications use a separate channel and identity.
 
 ## Validation
 

@@ -2,7 +2,7 @@
 Type=Application
 Name=Unity
 Comment=Connect with your phone through the Unity daemon
-Exec=unity-gtk
+Exec=@GTK_LAUNCHER@
 Icon=org.unityconnect.Unity
 Terminal=false
 Categories=GNOME;GTK;Utility;

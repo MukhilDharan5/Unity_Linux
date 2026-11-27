@@ -54,7 +54,7 @@ async fn list(kind: &str) -> Result<Vec<Value>> {
 fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
-fn bt_address(v: &Value) -> Option<String> {
+pub(super) fn bt_address(v: &Value) -> Option<String> {
     v["properties"]["api.bluez5.address"]
         .as_str()
         .map(String::from)

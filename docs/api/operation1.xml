@@ -39,6 +39,9 @@
     <method name="GetState">
       <arg type="s" direction="out"/>
     </method>
+    <method name="GetStatus">
+      <arg type="s" direction="out"/>
+    </method>
     <method name="Cancel">
     </method>
     <signal name="Changed">

@@ -15,6 +15,11 @@ import tempfile
 import time
 import unittest
 
+# Isolated daemons must never publish to the host's real virtual webcam.
+os.environ['UNITY_PHONE_CAMERA_DISABLED'] = '1'
+# Tests with real sound servers provide their own private PULSE_SERVER below.
+os.environ['PULSE_SERVER'] = 'unix:/nonexistent/unity-integration-pulse'
+
 import gi
 from gi.repository import Gio, GLib
 from fake_notifications import FakeNotifications
@@ -38,7 +43,7 @@ def wait_for(predicate, timeout=5):
 
 
 class Peer:
-    def __init__(self, port, fingerprint, secret=None, stream=None, network_info=False, automatic_clipboard=True):
+    def __init__(self, port, fingerprint, secret=None, stream=None, network_info=False, automatic_clipboard=True, connection_info=False):
         self.automatic_clipboard = automatic_clipboard
         # A test-only pin verifier; production Android verifies in X509TrustManager before application data.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -48,7 +53,7 @@ class Peer:
         self.sock = context.wrap_socket(stream if stream is not None else socket.create_connection(('127.0.0.1', port)), server_hostname='unity.local')
         self.sock.settimeout(5)
         assert hashlib.sha256(self.sock.getpeercert(binary_form=True)).hexdigest() == fingerprint
-        self.send({'type': 'hello', 'version': 1, 'device_id': DEVICE, 'name': 'Integration peer', 'capabilities': CAPS, 'network_info': network_info})
+        self.send({'type': 'hello', 'version': 1, 'device_id': DEVICE, 'name': 'Integration peer', 'capabilities': CAPS, 'network_info': network_info, 'connection_info': connection_info})
         reply = self.read()
         self.pending = reply['type'] == 'pair_pending'
         if not self.pending:
@@ -168,12 +173,14 @@ class Integration(unittest.TestCase):
         path = '/org/unityconnect/devices/d_' + DEVICE
         wait_for(lambda: 'connected' in self.cli('list').stdout)
         caps = json.loads(self.cli('capabilities', DEVICE).stdout)
-        self.assertEqual(len(caps), 30)
+        self.assertEqual(len(caps), 35)
         for feature in ('call_control',):
             self.assertEqual(next(c for c in caps if c['id'] == feature)['status'], 'available')
         # Private phone state is blocked before an explicit client grant.
         with self.assertRaises(GLib.Error):
             self.call(self.bus, path, 'org.unityconnect.Device1', 'GetState')
+        with self.assertRaises(GLib.Error):
+            self.call(self.bus, MANAGER, 'org.unityconnect.Manager1', 'GetPeripherals')
         with self.assertRaises(GLib.Error):
             self.call(self.bus, MANAGER, 'org.unityconnect.Manager1', 'ApproveAccess', '(sb)', (self.bus.get_unique_name(), True))
         name = self.call(self.bus, MANAGER, 'org.unityconnect.Manager1', 'RequestAccess', '(sas)', ('Integration', ['read', 'control']))
@@ -279,6 +286,37 @@ class Integration(unittest.TestCase):
         peer.event('clipboard', {'text': 'must not be retained'})
         time.sleep(.05)
         self.assertNotIn('clipboard', json.loads(self.cli('status', DEVICE).stdout)['state'])
+        inventory = json.loads(self.call(self.bus, MANAGER, 'org.unityconnect.Manager1', 'GetPeripherals'))
+        self.assertTrue(inventory['name'])
+        self.assertIsInstance(inventory['devices'], list)
+        peripheral_capability = {'id': 'peripherals', 'status': 'available', 'reason': '', 'revision': 2}
+        peer.send({'type': 'capabilities', 'capabilities': CAPS + [peripheral_capability]})
+        phone_inventory = {'name': 'Test phone', 'devices': [
+            {'id': '12' * 16, 'name': 'Phone headphones', 'kind': 'audio', 'transport': 'bluetooth'}]}
+        peer.event('peripherals', phone_inventory)
+        wait_for(lambda: json.loads(self.cli('status', DEVICE).stdout)['state'].get('peripherals') == phone_inventory)
+
+        def request_devices(request_id, action='refresh', data=None):
+            peer.send({'type': 'request', 'id': request_id, 'feature': 'peripherals', 'action': action, 'data': data or {}})
+            while True:
+                message = peer.read()
+                if message['type'] == 'result' and message['id'] == request_id:
+                    return message
+
+        desktop_report = request_devices('33' * 16)
+        self.assertTrue(desktop_report['ok'], desktop_report)
+        self.assertEqual(desktop_report['data']['name'], inventory['name'])
+        self.assertFalse(desktop_report['data']['control'])
+        self.assertFalse(request_devices('34' * 16, 'bluetooth_connect', {'id': '12' * 16})['ok'])
+        self.call(self.bus, path, 'org.unityconnect.Device1', 'SetBluetoothControl', '(b)', (True,))
+        self.assertTrue(request_devices('35' * 16)['data']['control'])
+        self.assertFalse(request_devices('36' * 16, 'bluetooth_connect', {'id': 'bad-address'})['ok'])
+        self.call(self.bus, path, 'org.unityconnect.Device1', 'SetBluetoothControl', '(b)', (False,))
+        self.assertFalse(request_devices('37' * 16)['data']['control'])
+        self.assertFalse(request_devices('44' * 16, 'headset_settings', {'id': '12' * 16})['ok'])
+        self.cli('feature', DEVICE, 'peripherals', '--disable')
+        self.assertFalse(request_devices('55' * 16)['ok'])
+        self.assertNotIn('peripherals', json.loads(self.cli('status', DEVICE).stdout)['state'])
         # Multiple simultaneous API clients do not own daemon lifetime.
         self.bus.close_sync(None)
         self.assertEqual(self.cli('diagnose').returncode, 0)

@@ -10,7 +10,7 @@ impl Plugin for Feature {
             group: "sharing",
             sensitive: true,
             blocked: "",
-            actions: &["list", "get", "copy", "preview"],
+            actions: &["list", "get", "copy", "open", "metadata", "preview"],
         }
     }
     fn command(&self, action: &str, data: &Value) -> Result<()> {

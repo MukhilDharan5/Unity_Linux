@@ -103,8 +103,10 @@ def verify(app):
         assert not win.select_files([Gio.File.new_for_path(str(folder)), Gio.File.new_for_uri('https://example.test/file')])
         large = folder / 'large.bin'
         with large.open('wb') as stream:
-            stream.truncate(module.MAX_FILE + 1)
-        assert not win.select_files([Gio.File.new_for_path(str(large))])
+            stream.truncate(6 * 1024**3 + 1)
+        assert win.select_files([Gio.File.new_for_path(str(large))])
+        files.append(large)
+        selected.append(Gio.File.new_for_path(str(large)))
         # The receiver must acknowledge each file before the queue advances.
         win.client.fail = True
         win.send_selected_files()

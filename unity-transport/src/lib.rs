@@ -31,7 +31,15 @@ pub enum Workload {
 pub fn workload(feature: &str) -> Workload {
     if matches!(
         feature,
-        "files" | "photos" | "browsing" | "audio" | "screen" | "scrcpy"
+        "files"
+            | "photos"
+            | "browsing"
+            | "audio"
+            | "screen"
+            | "scrcpy"
+            | "camera"
+            | "microphone"
+            | "wellbeing"
     ) {
         Workload::Bulk
     } else {
@@ -154,6 +162,18 @@ mod tests {
             Message::Pong
         ));
     }
+    #[test]
+    fn screen_time_prefers_lan_and_can_fall_back_to_bluetooth() {
+        assert_eq!(
+            select(&[Kind::Bluetooth, Kind::Lan], workload("wellbeing")),
+            Some(Kind::Lan)
+        );
+        assert_eq!(
+            select(&[Kind::Bluetooth], workload("wellbeing")),
+            Some(Kind::Bluetooth)
+        );
+    }
+
     #[test]
     fn rfcomm_supports_bulk_and_prefers_lan_for_speed() {
         assert_eq!(

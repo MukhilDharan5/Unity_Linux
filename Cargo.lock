@@ -1151,6 +1151,7 @@ dependencies = [
  "hex",
  "libc",
  "rand",
+ "regex-automata",
  "rustls",
  "serde",
  "serde_json",
@@ -1180,6 +1181,7 @@ dependencies = [
  "unity-core",
  "unity-plugins",
  "unity-protocol",
+ "uuid",
  "zbus",
 ]
 

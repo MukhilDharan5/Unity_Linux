@@ -41,9 +41,11 @@ class Launcher(unittest.TestCase):
         script = self.prefix / 'share/unity/unity.py'
         shutil.copyfile(ROOT / 'tests/fixtures/access_client.py', script)
         script.chmod(0o644)
-        phone_script = self.prefix / 'share/unity-phone/unity_phone.py'
-        shutil.copyfile(ROOT / 'tests/fixtures/access_client.py', phone_script)
-        phone_script.chmod(0o644)
+        for path in ('share/unity-phone/unity_phone.py', 'share/unity-messages/unity_messages.py', 'share/unity-gallery/unity_gallery.py'):
+            companion_script = self.prefix / path
+            companion_script.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / 'tests/fixtures/access_client.py', companion_script)
+            companion_script.chmod(0o644)
         self.bus = Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],
             Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
         self.log = open(self.dir / 'processes.log', 'a')
@@ -72,6 +74,12 @@ class Launcher(unittest.TestCase):
         # Do not activate a production installation on the isolated test bus.
         wait_for(lambda: BUS in self.bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
             'org.freedesktop.DBus', 'ListNames', None, None, Gio.DBusCallFlags.NONE, 1000, None).unpack()[0])
+        # The bus API is exported before the LAN listener binds.
+        def listening():
+            with socket.socket() as connection:
+                connection.settimeout(.2)
+                return connection.connect_ex(('127.0.0.1', self.port)) == 0
+        wait_for(listening)
 
     def cli(self, *args):
         return subprocess.run([self.prefix / 'bin/unityctl', *args], check=True, capture_output=True, text=True, timeout=10)
@@ -91,6 +99,16 @@ class Launcher(unittest.TestCase):
         self.launcher = subprocess.Popen([self.prefix / 'bin/unityctl', 'launch-gtk', *options],
             env=dict(os.environ, UNITY_TEST_ACCESS_STATE=str(self.state)), stdout=self.log, stderr=self.log)
         return wait_for(lambda: self.status() if self.status().get('approved') else None)
+
+    def test_gallery_launcher_grants_only_its_installed_child(self):
+        self.launcher = subprocess.Popen([self.prefix / 'bin/unityctl', 'launch-gallery', '--device', 'ab'*16],
+            env=dict(os.environ, UNITY_TEST_ACCESS_STATE=str(self.state)), stdout=self.log, stderr=self.log)
+        opened = wait_for(lambda: self.status() if self.status().get('approved') else None)
+        self.assertNotEqual(opened['pid'], self.launcher.pid)
+        self.assertEqual(opened['arguments'], ['--device='+'ab'*16])
+        self.assertFalse(json.loads(self.call('GetAccessStatus'))['approved'])
+        os.kill(opened['pid'], signal.SIGTERM)
+        self.assertEqual(self.launcher.wait(timeout=5), 0)
 
     def test_launch_reopen_restart_and_revocation(self):
         first = self.launch()
@@ -140,9 +158,9 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.launcher.wait(timeout=5), 0)
         self.assertIsNone(self.daemon.poll())
         self.assertEqual(json.loads(self.cli('diagnose').stdout)['api_version'], 1)
-        for option in ('--open-messages','--open-notifications'):
+        for option, child_option in (('--open-messages', '--device'), ('--open-notifications', '--open-notifications')):
             opened=self.launch(option,'ab'*16)
-            self.assertEqual(opened['arguments'],[option+'='+'ab'*16])
+            self.assertEqual(opened['arguments'],[child_option+'='+'ab'*16])
             os.kill(opened['pid'],signal.SIGTERM);self.assertEqual(self.launcher.wait(timeout=5),0)
         invalid = subprocess.run([self.prefix / 'bin/unityctl', 'launch-gtk', '--unity-phone', '../other'], capture_output=True, text=True)
         self.assertNotEqual(invalid.returncode, 0)

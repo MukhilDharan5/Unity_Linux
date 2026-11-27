@@ -21,6 +21,11 @@ pub struct Capability {
     pub id: String,
     pub status: Availability,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u32,
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 impl Capability {
     pub fn available(id: &str) -> Self {
@@ -28,6 +33,7 @@ impl Capability {
             id: id.into(),
             status: Availability::Available,
             reason: String::new(),
+            revision: 0,
         }
     }
     pub fn unsupported(id: &str, reason: &str) -> Self {
@@ -35,12 +41,19 @@ impl Capability {
             id: id.into(),
             status: Availability::Unsupported,
             reason: reason.into(),
+            revision: 0,
         }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
+    InputHello {
+        version: u32,
+        device_id: String,
+        feature: String,
+        token: String,
+    },
     ScrcpyHello {
         version: u32,
         device_id: String,
@@ -80,6 +93,9 @@ pub enum Message {
         capabilities: Vec<Capability>,
         #[serde(default)]
         network_info: bool,
+        /// Core connection recovery, independent of optional device features.
+        #[serde(default)]
+        connection_info: bool,
     },
     Challenge {
         nonce: String,
@@ -133,7 +149,7 @@ pub fn validate_hello(
     if !valid_id(id) || name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
         bail!("invalid device identity")
     }
-    if capabilities.len() > 32
+    if capabilities.len() > 40
         || capabilities
             .iter()
             .any(|c| c.id.len() > 64 || c.reason.len() > 512)

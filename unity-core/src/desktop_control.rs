@@ -13,11 +13,18 @@ pub(super) fn capabilities(disabled: &[String]) -> Vec<Capability> {
         "desktop_media",
         "sound",
         "audio",
+        "camera",
+        "microphone",
         "media_artwork",
+        "peripherals",
+        unity_plugins::continuity::ID,
     ]
     .iter()
     .map(|id| {
         let mut cap = Capability::available(id);
+        if *id == "peripherals" {
+            cap.revision = unity_plugins::peripherals::REVISION;
+        }
         if disabled.iter().any(|f| {
             f == id || matches!(*id, "desktop_media" | "sound" | "media_artwork") && f == "media"
         }) {
@@ -70,7 +77,13 @@ impl Engine {
             if !unity_protocol::valid_id(&id)
                 || !matches!(
                     feature.as_str(),
-                    "lock" | "screen" | "scrcpy" | "desktop_media" | "sound" | "audio"
+                    "lock"
+                        | "screen"
+                        | "scrcpy"
+                        | "desktop_media"
+                        | "sound"
+                        | "audio"
+                        | "peripherals"
                 )
             {
                 bail!("Unsupported desktop request")
@@ -78,23 +91,34 @@ impl Engine {
             unity_plugins::plugin(&feature)
                 .context("unknown feature")?
                 .command(&action, &data)?;
-            {
+            let (extended, bluetooth_control) = {
                 let state = self.state.lock().await;
                 let session = state.sessions.get(&device).context("device disconnected")?;
                 let d = state.devices.get(&device).context("unknown device")?;
+                let capability = d
+                    .capabilities
+                    .iter()
+                    .find(|c| c.id == feature && unity_plugins::command_available(c))
+                    .context("Desktop feature disabled or not authorized for this session")?;
                 if session.generation(&generation).is_none()
                     || d.disabled.contains(&feature)
                     || matches!(feature.as_str(), "desktop_media" | "sound")
                         && d.disabled.iter().any(|f| f == "media")
-                    || !d
-                        .capabilities
-                        .iter()
-                        .any(|c| c.id == feature && unity_plugins::command_available(c))
                 {
                     bail!("Desktop feature disabled or not authorized for this session")
                 }
-            }
-            if feature == "sound" {
+                let extended = capability.revision >= unity_plugins::peripherals::REVISION;
+                (extended, extended && d.bluetooth_control)
+            };
+            if feature == "peripherals" {
+                if action != "refresh" {
+                    if !bluetooth_control {
+                        bail!("Allow this phone to control Bluetooth in Unity on the laptop first")
+                    }
+                    crate::peripherals::control(&action, &data).await?;
+                }
+                Ok(crate::peripherals::snapshot(extended, bluetooth_control).await)
+            } else if feature == "sound" {
                 if data["source"] != "desktop" {
                     bail!("Phone requests can only control laptop output")
                 }

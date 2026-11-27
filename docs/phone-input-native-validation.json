@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-22",
+  "host": "Fedora Linux 45; Linux 7.3.4-300.fc45.x86_64; PipeWire 1.6.11",
+  "change": "Keep phone camera and microphone registered as native app inputs independently of sensor sharing",
+  "build": "Release workspace built offline and installed to the existing user Unity daemon; previous binary backed up",
+  "checks": {
+    "workspace_unit_tests": "63 passed outside the network-restricted sandbox",
+    "clippy": "workspace/all-targets passed with warnings denied",
+    "native_microphone_integration": "passed: startup enumeration, stable source index, PCM, idle silence, cancellation, token/sequence rejection, crash and audio-server restart recovery, preserved defaults",
+    "native_camera_integration": "passed: synthetic paired TLS JPEGs, native V4L2 reader, idle PipeWire capture before and after sharing, stable portal source identity",
+    "existing_audio_integration": "passed",
+    "existing_dbus_integration": "passed",
+    "gnome_sound_inputs": "Unity Phone Microphone enumerated through Gvc.MixerControl alongside the laptop input",
+    "physical_phone_camera": "paired SM-M356B camera streamed over LAN; three frames read through V4L2 and three through PipeWire/GStreamer",
+    "physical_phone_microphone": "paired SM-M356B microphone streamed over LAN; native parec received 36480 bytes in memory; no recording saved",
+    "physical_sensor_cleanup": "both phone sharing sessions stopped after validation"
+  },
+  "scope": "Linux/Android. Apps and websites retain normal camera/microphone permissions and may need their cached device list reopened. No per-app compatibility guarantee."
+}

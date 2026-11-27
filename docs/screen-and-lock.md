@@ -1,5 +1,7 @@
 # Screen sharing and remote locking
 
+Companion 0.1.49 exposes Screen sharing and Remote control directly on its first page. Screen sharing keeps its enable switches and Shizuku setup beside capture actions. Standalone Remote keyboard and touch can use authorized Shizuku access; Unity keyboard and remote touch accessibility remain alternatives. Standard text and normalized taps/swipes use fixed Android input commands. Unicode and literal `%s` text require Unity keyboard with a focused field. Shizuku must be running and Unity authorized.
+
 Update both Unity Linux and the Android companion (0.1.23 or later for the new viewer controls). Install the daemon component as well as GTK: it includes `libexec/unity/screen-capture.py` and `display-guard.py`. Restart the updated daemon and reconnect the phone. Existing pairing and settings are retained.
 
 On Android, enable **Features → Remote control → Remote device locking** and **Screen sharing**. Both are off by default. Linux also has per-device feature switches in Settings; disabling either feature blocks phone requests as well as desktop requests.

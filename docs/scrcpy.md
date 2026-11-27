@@ -1,8 +1,9 @@
 # Phone screen and control with scrcpy
 
-Unity Linux and Android Preview **0.1.39** integrate the unmodified upstream
-[scrcpy 5.0.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1) client and
-server. scrcpy captures/encodes video, draws the laptop window, handles keyboard,
+Unity integrates the upstream
+[scrcpy 5.0.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1) client.
+Companion **0.1.57** bundles its server with the Android 17 desktop compatibility
+backport documented in [server provenance](../../Unity_Android/third_party/scrcpy/README.md). scrcpy captures/encodes video, draws the laptop window, handles keyboard,
 mouse and touchpad input, and injects phone input. Unity starts the server through
 Shizuku and carries scrcpy's sockets over its existing pinned TLS connection.
 There is no screen encoder or input-injection implementation in Unity for this mode.
@@ -46,6 +47,127 @@ unityctl run DEVICE_ID scrcpy stop
 
 The legacy phone JPEG viewer and all computer-to-phone display modes remain in
 **Computer screen and compatibility modes** and continue to use their existing OS approval dialogs.
+
+## Phone apps in a virtual display
+
+Update the Linux daemon and GTK client and install companion **0.1.60**. On the
+phone, enable **Screen sharing → Screen access → Phone apps** and **Phone screen
+and control (scrcpy)**, then start Shizuku and authorize Unity. On the laptop,
+open **Apps**. The grid shows launcher apps with their phone icons from the phone's current Android
+profile; use Search or Refresh after installing or removing apps. Large inventories
+are bounded to 500 entries / 60 KB and report truncation. Transparent 64-pixel PNG
+icons load separately, with two requests at a time and a 24 KB limit per icon.
+The laptop caches icons for the selected device until refresh or disconnect.
+
+Click an app to open a dynamically resizable phone virtual display. App windows
+use a 160 dpi Android layout; dragging an edge
+changes the Android display size and makes the app reflow instead of stretching
+a fixed phone image. The initial virtual canvas is 960 × 1280 and video is bounded
+to 2560 pixels on its longest edge. Virtual app and desktop displays use
+`--display-ime-policy=hide`, so focusing a text field does not open Android's
+on-screen keyboard on the phone or virtual display. Type with the laptop keyboard. Upstream
+scrcpy creates and captures only that display, starts the selected package there
+and handles keyboard, mouse and touchpad input. The physical phone display is
+not mirrored. Multiple different phone apps can stay open at once, with no Unity
+app-count cap. Each has its own resizable window and virtual display. Closing
+one window stops only that
+app session. Other apps stay launchable in the grid; **Stop/Close all windows**
+closes all app sessions. Close app windows before opening a full desktop or phone
+mirror. An app already open stays disabled in the grid until its window closes.
+
+For automatic unlock, enable **Wake and unlock phone** on Android and use
+**Apps → Automatic phone unlock → Set up** to save the phone's existing PIN or
+password in the laptop keyring. Each launch waits for the existing unlock flow;
+the phone only enters a credential if needed and makes at most one attempt.
+If authentication fails, app launching stops with unlock guidance. An already
+unlocked phone can open apps with remote unlock disabled. Patterns must be
+entered on the phone.
+
+Enable **Keep phone display off** before opening an app to send scrcpy's
+`--turn-screen-off` control while the virtual app display remains available.
+The switch is remembered on the laptop. In the viewer, Alt+O turns the physical
+screen off and Alt+Shift+O turns it on. Pressing the physical power button can
+also turn it on. Virtual app sessions use upstream cleanup to restore display
+power on exit. Closing the viewer, pressing Stop, disconnecting, disabling Phone
+apps/scrcpy or losing Shizuku stops sharing; the temporary display and its
+activities are destroyed instead of moving onto the main phone display.
+
+Some Android apps or device policies restrict secondary displays, and protected
+content may appear black. App audio is not included in this integration.
+The bridge and automated tests use the pinned upstream 5.0.1 virtual-display,
+app-start and screen-power controls; real device compatibility still requires
+validation with the updated companion installed.
+
+Upstream references: [virtual displays](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/virtual-display.md)
+and [app startup / display power](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/device.md).
+Validation: `python3 tests/apps_ui.py --broadway` checks actual GTK controls and
+wide/narrow rendering; `tests/scrcpy_bridge_test.py` verifies app-start and power
+messages emitted by the real scrcpy client; `tests/scrcpy_integration.py` checks
+app inventories, virtual-session options and feature revocation over D-Bus and TLS.
+
+Individual app windows use the phone app's name and 64-pixel icon. Unity caches
+validated icons per phone/package, passes them through `SCRCPY_ICON_DIR`, and
+assigns a stable `SDL_APP_ID` plus a matching desktop entry and icon.
+Wayland compositors use this identity for dock/task-switcher grouping and icons;
+X11 also receives the app icon and window class. In **Apps**, right-click a phone
+app and choose **Pin to laptop apps** to find it in GNOME's app grid or KDE's
+application launcher. Choose **Unpin from laptop apps** to hide it again. Each
+launcher opens a window through `unityctl phone-app DEVICE_ID PACKAGE` using
+the paired phone, automatic unlock when configured, and authenticated scrcpy.
+
+## scrcpy desktop modes
+
+With companion **0.1.60** and the matching desktop update, select **Overview →
+Android desktop (scrcpy) → Open desktop** or **Apps → scrcpy desktop modes → Open
+desktop**. Unity opens its own phone workspace on a separate landscape virtual
+display, initially 1920 × 1080 / 160 dpi. scrcpy sizes the laptop window to fit its screen. Drag
+window edges or maximize it to reflow the Android desktop using upstream
+`--flex-display`. Automatic unlock and the Apps screen-off option apply here too.
+
+For phones with freeform-window support, Unity applies
+`wm set-display-windowing-mode -d <new-virtual-display-id> 5` to every new
+Android/Samsung desktop session, so launcher apps inherit floating-window mode.
+It reapplies once after Samsung launcher initialization and restores the prior
+mode before destroying the display. The physical phone display is never targeted.
+This is the display-local workaround described in [LocalDex's technical notes](https://github.com/sam1am/localdex/blob/main/docs/TECHNICAL.md)
+and [AOSP's window commands](https://github.com/aosp-mirror/platform_frameworks_base/blob/master/services/core/java/com/android/server/wm/WindowManagerShellCommand.java).
+
+On Android 17+, the bundled server backports [scrcpy PR #7055](https://github.com/Genymobile/scrcpy/pull/7055):
+decorated virtual displays use `ALLOWS_CONTENT_MODE_SWITCH`, without the
+incompatible `OWN_CONTENT_ONLY` / `SHOULD_SHOW_SYSTEM_DECORATIONS` flags.
+This allows the desktop shell to add native captions, window controls and
+resize handling. Single-app displays and older Android versions retain their
+upstream flag behavior. The client and wire protocol remain scrcpy 5.0.1.
+
+Two independent choices remain available:
+
+- **Android desktop** uses Unity's launcher and Android app windows, inspired by
+  Android-Dex's desktop workflow.
+- **Samsung DeX (experimental)** uses Samsung's own installed secondary-display
+  launcher. Unity detects classic DeX Home and One UI Home's integrated
+  `SECONDARY_HOME` activity. On this SM-M356B, the detected component is
+  `com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher`.
+  Both desktop modes enable virtual-display system decorations and launch only on
+  that display. Partial firmware support can limit native DeX functionality.
+  The option explains when a compatible launcher is missing; Android desktop
+  stays independently available. Unity does not install DeX components or change
+  the phone's default launcher or phone-wide developer settings.
+
+The Android workspace has a searchable app grid, native phone icons, a clock, and a dock
+for the ten most recently launched apps. On phones advertising Android freeform
+window management, apps open as floating windows with Android's window controls;
+otherwise they open maximized and Back returns to the launcher. Some apps enforce
+their own layout/window policy. No phone-wide developer settings, resolution,
+DPI or default launcher are changed. Stop in Unity, the desktop's close button,
+or closing the scrcpy viewer releases the virtual display and its activities.
+The normal phone screen continues separately. A full desktop or phone mirror is exclusive with individual app windows; stop it
+before launching apps from the grid.
+
+[Android-Dex](https://github.com/Shrey113/Android-Dex) and its documented app
+launcher, taskbar and window lifecycle provided the interaction reference.
+Unity's implementation uses its existing pinned TLS/Shizuku path, its own
+launcher, the unmodified upstream client, and the documented server backport. It does not bundle
+Android-Dex or require a separate ADB connection.
 
 ## Wake and unlock
 

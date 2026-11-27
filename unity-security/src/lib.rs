@@ -20,11 +20,14 @@ use std::{
 pub struct Trust {
     pub name: String,
     pub secret: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bluetooth_control: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct TrustStore {
     pub devices: BTreeMap<String, Trust>,
 }
+#[derive(Clone)]
 pub struct Identity {
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
@@ -72,6 +75,18 @@ struct StoredIdentity {
     key: Vec<u8>,
 }
 impl Identity {
+    /// Read an existing identity without generating a replacement after deletion.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let stored: StoredIdentity =
+            serde_json::from_slice(&read_private(&dir.join("identity.json"))?)?;
+        let identity = Self {
+            fingerprint: hex::encode(Sha256::digest(&stored.cert)),
+            cert: stored.cert,
+            key: stored.key,
+        };
+        identity.server_config()?;
+        Ok(identity)
+    }
     pub fn load_or_create(dir: &Path) -> Result<Self> {
         private_dir(dir)?;
         let p = dir.join("identity.json");

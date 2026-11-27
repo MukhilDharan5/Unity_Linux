@@ -1,0 +1,46 @@
+{
+  "date": "2026-11-20",
+  "platforms": [
+    "Linux",
+    "Android"
+  ],
+  "builds": {
+    "linux": "scripts/build.sh: release workspace and dist packaging passed",
+    "android": "0.1.45 (46): debug APK assembled; signature verified"
+  },
+  "checks": {
+    "rust_unit_tests": {
+      "passed": 63,
+      "failed": 0
+    },
+    "android_unit_tests": {
+      "passed": 178,
+      "failed": 0
+    },
+    "clippy": "workspace/all-targets passed with warnings denied",
+    "native_microphone": "private PipeWire + WirePlumber, paired TLS, native parec data, defaults, token rejection/replay, capability refresh, cancel, disable, crash recovery passed",
+    "gtk_controls": "actual GTK camera/microphone control test passed using private Broadway server",
+    "ffmpeg": "three JPEGs decoded and converted into three 1280x720 YUV420 frames",
+    "regressions": [
+      "D-Bus/TLS integration passed",
+      "existing media audio routing integration passed",
+      "staged installation and GTK uninstall independence passed"
+    ],
+    "android_lint": {
+      "status": "fails on 5 existing Bluetooth MissingPermission errors",
+      "files": [
+        "Peripherals.kt:79",
+        "Peripherals.kt:99",
+        "Peripherals.kt:164 (two reports)",
+        "PhoneConnectivity.kt:175"
+      ],
+      "new_sensor_errors": 0
+    }
+  },
+  "hardware_validation": {
+    "phone_camera": "not performed",
+    "phone_microphone": "not performed; native laptop microphone tested with synthetic authenticated phone data",
+    "v4l2_loopback_output": "not performed; driver/device not installed"
+  },
+  "host_installation": "Builds produced; no application update or kernel-driver setup applied to the host or phone."
+}

@@ -70,7 +70,8 @@ def capture():
     global index, snapshot_attempts
     try:
         name, width, height, dark = cases[index]
-        assert len(win.pages) == 9
+        assert len(win.pages) == 11 and win.pages['devices'].page_title == 'Devices'
+        assert win.pages['apps'].page_title == 'Apps'
         assert 'calls' not in win.pages
         assert win.sidebar_toolbar.get_top_bar_style() == Adw.ToolbarStyle.FLAT
         assert win.content_toolbar.get_top_bar_style() == Adw.ToolbarStyle.FLAT
@@ -82,13 +83,13 @@ def capture():
         assert 'messages' not in win.pages
         assert not hasattr(win, 'sms_body')
         assert not any(method == 'Execute' and args[0] == 'sms' for method, args in win.client.calls)
-        assert win.pages['photos'].page_title == 'Photos'
+        assert win.pages['photos'].page_title == 'Gallery'
         sp = Adw.LengthUnit.to_px(Adw.LengthUnit.SP, 1, Gtk.Settings.get_default())
         assert win.split.get_collapsed() == (win.get_width() <= 760 * sp), 'Main breakpoint'
         assert win.art_picture.get_paintable() is not None
-        assert sum(1 for _ in win.photo_widgets.values()) == 8
-        assert all(w['texture'] is not None for w in win.photo_widgets.values())
-        assert win.preview_inflight <= 2
+        assert not hasattr(win, 'photo_widgets')
+        assert win.photos_button.get_label() == 'Open Unity Gallery'
+        assert not any(method == 'Execute' and args[0] == 'photos' for method, args in win.client.calls)
         # Broadway can invalidate AdwDialogHost's allocation during a theme/size change.
         win.get_child().allocate(win.get_width(), win.get_height(), -1, None)
         paintable = Gtk.WidgetPaintable.new(win); snapshot = Gtk.Snapshot()
@@ -122,7 +123,7 @@ def capture():
         try:
             # Sensitive views are cleared on disconnect, and previews use two bounded requests.
             win.render({})
-            assert not win.photo_items and not hasattr(win, 'message_data')
+            assert not hasattr(win, 'photo_items') and not hasattr(win, 'message_data')
             assert win.art_picture.get_paintable() is None
             assert not win.battery_power.get_visible()
             assert win.battery_power.get_label() == ''
@@ -138,10 +139,6 @@ def next_case():
     win.set_default_size(width, height)
     Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK if dark else Adw.ColorScheme.FORCE_LIGHT)
     win.nav.select_row(win.pages[name])
-    if name == 'photos' and index == 6:
-        win.preview_queue = list(win.photo_items)
-        win.pump_previews()
-        assert win.preview_inflight == 2
     win.present()
     GLib.timeout_add(700, capture)
     return False
@@ -219,15 +216,8 @@ def activated(application):
     assert win.notification_cards['one'][1] is card
     notifications.pop('extra')
     win.render_notifications(notifications)
-    # Older companions must not silently download full images as previews.
-    win.show_photos({'items': photo_items})
-    assert not win.preview_queue
-    assert 'Update the Android companion' in win.photo_status.get_label()
-    win.show_photos({'items': photo_items, 'preview_supported': True})
-    # Complete previews ahead of capture without introducing production fixture data.
-    for item in photo_items:
-        win.show_preview(item['id'], {'id': item['id'], 'preview': preview})
-    win.preview_queue.clear()
+    # Gallery data is owned by the dedicated application.
+    assert not hasattr(win, 'show_photos')
     win.render_capabilities()
     win.select_files([Gio.File.new_for_path(str(root / 'tests/fixtures/hello.json')),
                       Gio.File.new_for_path(str(root / 'tests/fixtures/preview.jpg'))])

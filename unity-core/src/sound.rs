@@ -20,10 +20,14 @@ pub(super) struct Backend {
     mutation: Mutex<VecDeque<(String, String, Instant)>>,
     refresh: Notify,
 }
-async fn pactl(args: &[&str]) -> Result<String> {
+pub(super) async fn pactl(args: &[&str]) -> Result<String> {
     let output = timeout(
         Duration::from_secs(3),
-        Command::new("pactl").args(args).kill_on_drop(true).output(),
+        Command::new("pactl")
+            .args(args)
+            .env("LC_ALL", "C")
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     .context("Sound server did not respond")??;

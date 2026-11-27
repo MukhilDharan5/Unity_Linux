@@ -48,6 +48,28 @@
     <method name="FirefoxStatus">
       <arg type="s" direction="out"/>
     </method>
+    <method name="NotificationCodeCopy">
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="DesktopLocked">
+      <arg name="desktop_id" type="s" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+    </method>
+    <method name="SetNotificationCodeCopy">
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
+    <method name="GetPeripherals">
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="SetHeadsetMode">
+      <arg name="id" type="s" direction="in"/>
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="ControlPeripherals">
+      <arg name="action" type="s" direction="in"/>
+      <arg name="payload_json" type="s" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
     <method name="SetFirefoxEnabled">
       <arg name="enabled" type="b" direction="in"/>
     </method>

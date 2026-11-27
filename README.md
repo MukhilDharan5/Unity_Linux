@@ -3,7 +3,7 @@
 Part of [Unity](https://github.com/MukhilDharan5/Unity). This is an independent repository. See [repository scope and dependencies](docs/repository.md) and the [Core / Basic / Advanced definitions](https://github.com/MukhilDharan5/Unity/blob/main/README.md#unity-core-basic-and-advanced). The current sources are combined builds; separate tier builds are not implemented.
 
 
-The current companion is **Unity 0.1.42**, using the original application name/package. Install **Unity Phone 1.0.1** for its approved signer, set Unity Phone as the default Phone app and enable companion access. The Fedora client consumes complete Phone call state/events via Unity and refreshes visible history/contact searches after provider changes. [Calling setup](docs/telephony.md).
+The current Android companion source is **Unity 0.1.63**, using the original application name/package. Install **Unity Phone 1.0.1** for its approved signer, set Unity Phone as the default Phone app and enable companion access. The Fedora client consumes complete Phone call state/events via Unity and refreshes visible history/contact searches after provider changes. [Calling setup](docs/telephony.md).
 
 Companion **0.1.55** adds dynamically resizing app windows, **Android desktop** and a separate **Samsung DeX (experimental)** option in Overview and Apps. The phone desktop includes an app launcher, a recent-app dock and floating windows on supported phones. [Desktop mode and resizing](docs/scrcpy.md#scrcpy-desktop-modes).
 
@@ -110,3 +110,7 @@ The KDE desktop update supports [starting directly from the phone](docs/screen-a
 Companion **0.1.24** adds [phone as extended display](docs/screen-and-lock.md#phone-as-an-extended-display). It creates a separate monitor beside the laptop, keeps the laptop screen on and preserves the primary monitor. Select the option from either app; phone touch/keyboard control is optional when starting from Linux.
 
 Phone camera and microphone can now be selected by other Linux apps as native input devices. Enable the matching Android features and see [phone input setup](docs/phone-inputs.md).
+
+## Relationship to other Unity projects
+
+The Linux daemon provides the authenticated connection and D-Bus API used by the desktop apps. Pair it with [Unity Android](https://github.com/MukhilDharan5/Unity_Android); [Unity Phone](https://github.com/MukhilDharan5/Unity_Phone) and [Unity Messages](https://github.com/MukhilDharan5/Unity_Messages) provide their own phone and desktop apps. [Unity Gallery](https://github.com/MukhilDharan5/Unity/tree/main/Unity_Gallery) and [Unity WellBeing](https://github.com/MukhilDharan5/Unity/tree/main/Unity_WellBeing) are separate frontends in the hub. [Context Engine](https://github.com/MukhilDharan5/Unity_Context_Engine) reads approved state and [Automation Engine](https://github.com/MukhilDharan5/Unity_Automation_Engine) can issue approved actions. [Continuity Companion](https://github.com/MukhilDharan5/Unity_Continuity_Companion) supplies the Firefox extension; Linux owns its native host.

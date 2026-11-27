@@ -1,5 +1,9 @@
 # Unity Linux
 
+![Unity Linux overview with a test phone](docs/images/overview.png)
+
+The screenshot shows the current GTK interface with an isolated test device.
+
 Part of [Unity](https://github.com/MukhilDharan5/Unity). This is an independent repository. See [repository scope and dependencies](docs/repository.md) and the [Core / Basic / Advanced definitions](https://github.com/MukhilDharan5/Unity/blob/main/README.md#unity-core-basic-and-advanced). The current sources are combined builds; separate tier builds are not implemented.
 
 
